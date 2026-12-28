@@ -1,0 +1,403 @@
+//! Immutable `Config` snapshot with dotted-path typed queries and secret redaction.
+
+const REDACTED_MARKER: String = "***REDACTED***"
+
+/// Immutable configuration snapshot backed by a typed `ConfigValue` tree.
+pub struct Config {
+	root: ConfigValue
+	secretKeys: List[String]
+}
+
+/// Splits a dotted path like `"db.pool.max_conns"` into validated non-empty segments.
+pub fun SplitDottedPath(path: String) -> List[String] ! ConfigError {
+	let n = path.Len()
+	if n == 0 {
+		return .Err(ConfigError.New(.InvalidValue, "configuration key path must not be empty"))
+	}
+	let parts: List[String] = []
+	var start: I64 = 0
+	var i: I64 = 0
+	for i <= n {
+		if i == n || path.ByteAt(i) == b'.' {
+			if i == start {
+				return .Err(ConfigError.At(.InvalidValue, path, "empty segment in dotted path"))
+			}
+			parts.Push(path.Slice(start, i))
+			start = i + 1
+		}
+		i += 1
+	}
+	.Ok(parts)
+}
+
+/// Returns `true` when `key` looks sensitive (password, secret, token, api_key, private_key, etc.).
+pub fun IsSensitiveKey(key: String) -> Bool {
+	let lower = AsciiLower(key)
+	lower.Contains("password") || lower.Contains("passwd") || lower.Contains("secret") ||
+		lower.Contains("token") || lower.Contains("api_key") || lower.Contains("apikey") ||
+		lower.Contains("private_key") || lower.Contains("credential") ||
+		lower.Contains("authorization")
+}
+
+fun IsExtraSecret(path: String, key: String, extra: List[String]) -> Bool {
+	let lowerPath = AsciiLower(path)
+	let lowerKey = AsciiLower(key)
+	var i: I64 = 0
+	for i < extra.Len() {
+		let target = AsciiLower(extra[i])
+		if target.Len() > 0 && (lowerPath == target || lowerKey == target) {
+			return true
+		}
+		i += 1
+	}
+	false
+}
+
+fun RedactValue(v: ConfigValue, curPath: String, extra: List[String]) -> ConfigValue {
+	match v {
+		.Map(m) => {
+			let out: Map[String, ConfigValue] = [:]
+			for k, child in m {
+				let full = if curPath.Len() == 0 {
+					k
+				} else {
+					curPath + "." + k
+				}
+				if IsSensitiveKey(k) || IsExtraSecret(full, k, extra) {
+					out.Set(k, ConfigValue.Str(REDACTED_MARKER))
+				} else {
+					out.Set(k, RedactValue(child, full, extra))
+				}
+			}
+			ConfigValue.Map(out)
+		}
+		.List(items) => {
+			let out = List[ConfigValue].WithCapacity(items.Len())
+			var i: I64 = 0
+			for i < items.Len() {
+				out.Push(RedactValue(items[i], curPath, extra))
+				i += 1
+			}
+			ConfigValue.List(out)
+		}
+		_ => v.Clone()
+	}
+}
+
+fun FormatSummaryInto(sb: StringBuilder, v: ConfigValue, prefix: String) {
+	match v {
+		.Map(m) => {
+			let keys = m.Keys()
+			keys.Sort()
+			var i: I64 = 0
+			for i < keys.Len() {
+				let k = keys[i]
+				let full = if prefix.Len() == 0 {
+					k
+				} else {
+					prefix + "." + k
+				}
+				match m.Get(k) {
+					.Some(child) => FormatSummaryInto(sb, child, full)
+					.None => {}
+				}
+				i += 1
+			}
+		}
+		.List(items) => {
+			sb.Append(prefix)
+			sb.Append("=[")
+			var i: I64 = 0
+			for i < items.Len() {
+				if i > 0 {
+					sb.Append(", ")
+				}
+				match items[i] {
+					.Null => sb.Append("null")
+					.Bool(b) => sb.Append(if b { "true" } else { "false" })
+					.Int(n) => sb.AppendI64(n)
+					.Float(f) => sb.AppendF64(f)
+					.Str(s) => sb.Append(s)
+					.List(_) => sb.Append("[...]")
+					.Map(_) => sb.Append("{...}")
+				}
+				i += 1
+			}
+			sb.Append("]\n")
+		}
+		.Null => {
+			sb.Append(prefix)
+			sb.Append("=null\n")
+		}
+		.Bool(b) => {
+			sb.Append(prefix)
+			sb.Append(if b { "=true\n" } else { "=false\n" })
+		}
+		.Int(n) => {
+			sb.Append(prefix)
+			sb.AppendByte(b'=')
+			sb.AppendI64(n)
+			sb.AppendByte(b'\n')
+		}
+		.Float(f) => {
+			sb.Append(prefix)
+			sb.AppendByte(b'=')
+			sb.AppendF64(f)
+			sb.AppendByte(b'\n')
+		}
+		.Str(s) => {
+			sb.Append(prefix)
+			sb.AppendByte(b'=')
+			sb.Append(s)
+			sb.AppendByte(b'\n')
+		}
+	}
+}
+
+def Config {
+	/// Returns an empty configuration snapshot.
+	pub fun Empty() -> Config {
+		Config{ root: ConfigValue.EmptyMap(); secretKeys: [] }
+	}
+
+	/// Creates a snapshot from a pre-built root `ConfigValue`.
+	pub fun FromValue(root: ConfigValue) -> Config {
+		Config{ root: root.Clone(); secretKeys: [] }
+	}
+
+	/// Deep-clones this snapshot (used for lock-free concurrent reads after swap).
+	pub fun Clone(self) -> Config {
+		let secrets = List[String].WithCapacity(self.secretKeys.Len())
+		var i: I64 = 0
+		for i < self.secretKeys.Len() {
+			secrets.Push(self.secretKeys[i])
+			i += 1
+		}
+		Config{ root: self.root.Clone(); secretKeys: secrets }
+	}
+
+	/// Looks up a raw `ConfigValue` by dotted path (zero allocation along the walk).
+	pub fun Get(self, path: String) -> ?ConfigValue {
+		let n = path.Len()
+		if n == 0 {
+			return .None
+		}
+		var cur = self.root
+		var start: I64 = 0
+		var i: I64 = 0
+		for i <= n {
+			if i == n || path.ByteAt(i) == b'.' {
+				if i == start {
+					return .None
+				}
+				let seg = path.Slice(start, i)
+				match cur {
+					.Map(m) => {
+						match m.Get(seg) {
+							.Some(next) => {
+								cur = next
+							}
+							.None => return .None
+						}
+					}
+					_ => return .None
+				}
+				start = i + 1
+			}
+			i += 1
+		}
+		.Some(cur)
+	}
+
+	pub fun Has(self, path: String) -> Bool {
+		match self.Get(path) {
+			.Some(_) => true
+			.None => false
+		}
+	}
+
+	pub fun GetString(self, path: String) -> ?String {
+		match self.Get(path) {
+			.Some(v) => {
+				match v {
+					.Str(s) => .Some(s)
+					.Int(n) => .Some(n.ToString())
+					.Float(f) => .Some(f.ToString())
+					.Bool(b) => .Some(if b { "true" } else { "false" })
+					_ => .None
+				}
+			}
+			.None => .None
+		}
+	}
+
+	pub fun GetStringOr(self, path: String, fallback: String) -> String {
+		match self.GetString(path) {
+			.Some(s) => s
+			.None => fallback
+		}
+	}
+
+	pub fun RequireString(self, path: String) -> String ! ConfigError {
+		match self.Get(path) {
+			.None => .Err(ConfigError.At(.MissingKey, path, "required string key is missing"))
+			.Some(v) => {
+				match v {
+					.Str(s) => .Ok(s)
+					_ => .Err(ConfigError.At(.TypeMismatch, path, "expected string, got " + v.TypeName()))
+				}
+			}
+		}
+	}
+
+	pub fun GetI64(self, path: String) -> ?I64 {
+		match self.Get(path) {
+			.Some(v) => {
+				match v {
+					.Int(n) => .Some(n)
+					.Str(s) => ParseStrictI64(s)
+					_ => .None
+				}
+			}
+			.None => .None
+		}
+	}
+
+	pub fun GetI64Or(self, path: String, fallback: I64) -> I64 {
+		match self.GetI64(path) {
+			.Some(n) => n
+			.None => fallback
+		}
+	}
+
+	pub fun RequireI64(self, path: String) -> I64 ! ConfigError {
+		match self.Get(path) {
+			.None => .Err(ConfigError.At(.MissingKey, path, "required integer key is missing"))
+			.Some(v) => {
+				match v {
+					.Int(n) => .Ok(n)
+					_ => .Err(ConfigError.At(.TypeMismatch, path, "expected int, got " + v.TypeName()))
+				}
+			}
+		}
+	}
+
+	pub fun GetF64(self, path: String) -> ?F64 {
+		match self.Get(path) {
+			.Some(v) => {
+				match v {
+					.Float(f) => .Some(f)
+					.Int(n) => .Some(n as F64)
+					_ => .None
+				}
+			}
+			.None => .None
+		}
+	}
+
+	pub fun GetF64Or(self, path: String, fallback: F64) -> F64 {
+		match self.GetF64(path) {
+			.Some(f) => f
+			.None => fallback
+		}
+	}
+
+	pub fun GetBool(self, path: String) -> ?Bool {
+		match self.Get(path) {
+			.Some(v) => {
+				match v {
+					.Bool(b) => .Some(b)
+					.Str(s) => {
+						let l = AsciiLower(s)
+						if l == "true" {
+							.Some(true)
+						} else if l == "false" {
+							.Some(false)
+						} else {
+							.None
+						}
+					}
+					_ => .None
+				}
+			}
+			.None => .None
+		}
+	}
+
+	pub fun GetBoolOr(self, path: String, fallback: Bool) -> Bool {
+		match self.GetBool(path) {
+			.Some(b) => b
+			.None => fallback
+		}
+	}
+
+	pub fun GetDurationMs(self, path: String) -> I64 ! ConfigError {
+		match self.Get(path) {
+			.None => .Err(ConfigError.At(.MissingKey, path, "required duration key is missing"))
+			.Some(v) => {
+				match v {
+					.Str(s) => {
+						match ParseDurationMs(s) {
+							.Ok(ms) => .Ok(ms)
+							.Err(e) => .Err(ConfigError.At(e.kind, path, e.message))
+						}
+					}
+					.Int(n) => {
+						if n < 0 {
+							return .Err(ConfigError.At(.InvalidValue, path, "duration must be non-negative"))
+						}
+						.Ok(n)
+					}
+					_ => .Err(ConfigError.At(.TypeMismatch, path, "expected duration string or int ms, got " + v.TypeName()))
+				}
+			}
+		}
+	}
+
+	pub fun GetDurationMsOr(self, path: String, fallbackMs: I64) -> I64 {
+		match self.GetDurationMs(path) {
+			.Ok(ms) => ms
+			.Err(_) => fallbackMs
+		}
+	}
+
+	/// Returns a sub-snapshot rooted at `path`.
+	pub fun GetSubConfig(self, path: String) -> ?Config {
+		match self.Get(path) {
+			.Some(v) => {
+				match v {
+					.Map(_) => .Some(Config{ root: v.Clone(); secretKeys: self.secretKeys })
+					_ => .None
+				}
+			}
+			.None => .None
+		}
+	}
+
+	/// Returns a redacted copy of this snapshot with sensitive keys masked as `"***REDACTED***"`.
+	pub fun Redact(self, extraSecrets: List[String]) -> Config {
+		let mergedSecrets = List[String].WithCapacity(self.secretKeys.Len() + extraSecrets.Len())
+		var i: I64 = 0
+		for i < self.secretKeys.Len() {
+			mergedSecrets.Push(self.secretKeys[i])
+			i += 1
+		}
+		i = 0
+		for i < extraSecrets.Len() {
+			mergedSecrets.Push(extraSecrets[i])
+			i += 1
+		}
+		Config{
+			root: RedactValue(self.root, "", mergedSecrets)
+			secretKeys: mergedSecrets
+		}
+	}
+
+	/// Formats a deterministic sorted `key=value` summary with sensitive keys automatically redacted.
+	pub fun FormatSummary(self) -> String {
+		let safe = self.Redact([])
+		let sb = StringBuilder.WithCapacity(256)
+		FormatSummaryInto(sb, safe.root, "")
+		sb.Build()
+	}
+}

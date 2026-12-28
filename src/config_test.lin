@@ -1,0 +1,290 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.fs
+import std.os
+import std.testing
+import std.time
+
+@Test
+fun TestPrecedenceAndMultiFormatMerge(t: ^testing.Test) {
+	var b = ConfigBuilder.New()
+	b = match b.AddDefaultStr("server.host", "127.0.0.1") {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	b = match b.AddDefaultI64("server.port", 8080) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	b = match b.AddDefaultBool("server.tls", false) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	b = b.AddToml("""
+		[server]
+		port = 9000
+		timeout = "2s500ms"
+		[db]
+		host = "toml-db"
+
+		""")
+	b = b.AddYaml("db:\n  port: 5432\n  pool: 16\n")
+	b = b.AddJson(#"{"db":{"host":"json-db","password":"top-secret-value"}}"#)
+	b = b.AddDotEnv("FEATURE__NEW_UI=true\nSERVER__PORT=9090\n")
+	let envMap: Map[String, String] = [:]
+	envMap.Set("APP__DB__HOST", "env-db")
+	envMap.Set("APP__SERVER__TLS", "true")
+	envMap.Set("APP__METRICS__RATIO", "0.75")
+	envMap.Set("UNRELATED_KEY", "ignored")
+	b = b.AddEnvMap("APP__", "__", envMap)
+	b = b.AddOverrideStr("server.host", "0.0.0.0")
+
+	let cfg = match b.Build() {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+
+	t.Equal(cfg.GetStringOr("server.host", ""), "0.0.0.0")
+	t.Equal(cfg.GetI64Or("server.port", 0), 9090)
+	t.Equal(cfg.GetBoolOr("server.tls", false), true)
+	t.Equal(cfg.GetStringOr("db.host", ""), "env-db")
+	t.Equal(cfg.GetI64Or("db.port", 0), 5432)
+	t.Equal(cfg.GetI64Or("db.pool", 0), 16)
+	t.Equal(cfg.GetBoolOr("feature.new_ui", false), true)
+	t.Equal(cfg.GetF64Or("metrics.ratio", 0.0), 0.75)
+	t.Equal(cfg.GetDurationMsOr("server.timeout", 0), 2500)
+
+	// Verify redaction never mutates the original snapshot.
+	let safe = cfg.Redact([])
+	t.Equal(safe.GetStringOr("db.password", ""), REDACTED_MARKER)
+	t.Equal(cfg.GetStringOr("db.password", ""), "top-secret-value")
+	let summary = cfg.FormatSummary()
+	t.Assert(summary.Contains(REDACTED_MARKER), "summary should mask secrets")
+	t.Assert(!summary.Contains("top-secret-value"), "summary must not leak raw password")
+}
+
+@Test
+fun TestErrorsDurationAndAdversarialLimits(t: ^testing.Test) {
+	let cfg = match ConfigBuilder.New().AddJson(#"{"port":"not-an-int","timeout":"1h30m"}"#).Build() {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+
+	match cfg.RequireString("db.host") {
+		.Ok(_) => t.Fail("expected missing key error")
+		.Err(e) => {
+			t.Equal(e.kind, ConfigErrorKind.MissingKey)
+			t.Equal(e.path, "db.host")
+		}
+	}
+	match cfg.RequireI64("port") {
+		.Ok(_) => t.Fail("expected type mismatch error")
+		.Err(e) => {
+			t.Equal(e.kind, ConfigErrorKind.TypeMismatch)
+			t.Equal(e.path, "port")
+		}
+	}
+	t.Equal(cfg.GetDurationMsOr("timeout", 0), 5400000)
+
+	// Invalid duration & overflow cases.
+	let badDurations = ["", "-5s", "10d", "99999999999999999999s", "abc", "5"]
+	var i: I64 = 0
+	for i < badDurations.Len() {
+		match ParseDurationMs(badDurations[i]) {
+			.Ok(_) => t.Fail("expected error for bad duration: " + badDurations[i])
+			.Err(_) => {}
+		}
+		i += 1
+	}
+
+	// Leading zero numeric strings stay strings; INT64_MIN parses cleanly.
+	match ParseScalarText("007") {
+		.Str(s) => t.Equal(s, "007")
+		_ => t.Fail("expected 007 to remain string")
+	}
+	match ParseScalarText("-9223372036854775808") {
+		.Int(n) => t.Equal(n, -9223372036854775807 - 1)
+		_ => t.Fail("expected INT64_MIN to parse as Int")
+	}
+
+	// Empty dotted segments rejected.
+	match SplitDottedPath("a..b") {
+		.Ok(_) => t.Fail("expected empty segment error")
+		.Err(e) => t.Equal(e.kind, ConfigErrorKind.InvalidValue)
+	}
+
+	// Max depth enforcement.
+	let tightLimits = ConfigLimits{ maxDepth: 2; maxKeys: 100; maxFileBytes: 1024 }
+	let b = match ConfigBuilder.New().WithLimits(tightLimits) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	match b.AddDefaultStr("a.b.c", "too-deep") {
+		.Ok(_) => t.Fail("expected depth limit error")
+		.Err(e) => t.Equal(e.kind, ConfigErrorKind.LimitExceeded)
+	}
+}
+
+fun ReaderWorker(store: ConfigStore, done: Channel[Bool]) {
+	var k: I64 = 0
+	for k < 50 {
+		let snap = store.Get()
+		_ = snap.GetI64Or("server.port", 0)
+		k += 1
+	}
+	_ = done.TrySend(true)
+}
+
+fun WriterWorker(store: ConfigStore, done: Channel[Bool]) {
+	var k: I64 = 0
+	for k < 20 {
+		let b2 = ConfigBuilder.New().AddJson(#"{"server":{"port":9191}}"#)
+		match b2.Build() {
+			.Ok(c) => store.Swap(c)
+			.Err(_) => {}
+		}
+		k += 1
+	}
+	_ = done.TrySend(true)
+}
+
+fun LoadCfgFile(cfgPath: String) -> Config ! ConfigError {
+	match ConfigBuilder.New().AddFile(cfgPath) {
+		.Ok(b) => b.Build()
+		.Err(e) => .Err(e)
+	}
+}
+
+@When(BuildTarget.HAS_FS && BuildTarget.HAS_THREADS)
+@Test
+fun TestHotReloadAndConcurrentSnapshots(t: ^testing.Test) {
+	let dir = os.TempDir() + "/lin_config_test_" + time.NowNanos().ToString()
+	match fs.EnsureDir(dir) {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	defer {
+		_ = fs.RemoveAll(dir)
+	}
+	let cfgPath = dir + "/app.toml"
+	match fs.WriteText(cfgPath, "[server]\nport = 8080\n") {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+
+	let initial = match LoadCfgFile(cfgPath) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let store = ConfigStore.New(initial)
+	let reloadCh = Channel[I64].New(4)
+	let errCh = Channel[String].New(4)
+
+	// Callback queries store.Get() to prove callbacks run strictly outside the lock.
+	store.OnReload { snap =>
+		let p = snap.GetI64Or("server.port", -1)
+		let fromStore = store.Get().GetI64Or("server.port", -2)
+		if p == fromStore {
+			_ = reloadCh.TrySend(p)
+		}
+	}
+
+	let w = match ConfigWatcher.StartFile(dir, cfgPath, 30, 30, store, errCh) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	defer {
+		w.Close()
+	}
+
+	// Update config to valid new port.
+	match fs.WriteText(cfgPath, "[server]\nport = 9191\n") {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	var gotPort: I64 = 0
+	var waited: I64 = 0
+	for waited < 60 {
+		match reloadCh.TryRecv() {
+			.Ok(p) => {
+				gotPort = p
+				break
+			}
+			_ => {
+				time.SleepMillis(25)
+				waited += 1
+			}
+		}
+	}
+	t.Equal(gotPort, 9191)
+	t.Equal(store.Get().GetI64Or("server.port", 0), 9191)
+
+	// Write malformed TOML; previous valid snapshot (9191) must stay intact.
+	match fs.WriteText(cfgPath, "[server\nport = broken") {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	var sawErr = false
+	waited = 0
+	for waited < 60 {
+		match errCh.TryRecv() {
+			.Ok(_) => {
+				sawErr = true
+				break
+			}
+			_ => {
+				time.SleepMillis(25)
+				waited += 1
+			}
+		}
+	}
+	t.Assert(sawErr, "expected reload error callback on invalid TOML")
+	t.Equal(store.Get().GetI64Or("server.port", 0), 9191)
+
+	// Concurrent reader/writer race check.
+	let done = Channel[Bool].New(4)
+	_ = spawn ReaderWorker(store, done)
+	_ = spawn ReaderWorker(store, done)
+	_ = spawn WriterWorker(store, done)
+	var finished: I64 = 0
+	for finished < 3 {
+		_ = <-done
+		finished += 1
+	}
+}

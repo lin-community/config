@@ -1,0 +1,272 @@
+//! Thread-safe atomic `ConfigStore` and debounced `fsnotify`-backed `ConfigWatcher`.
+
+@file:When(BuildTarget.HAS_FS && BuildTarget.HAS_THREADS)
+
+import fsnotify
+
+/// Callback invoked outside the store lock after a new valid `Config` snapshot is installed.
+pub type ConfigCallback = (Config) -> Unit
+
+/// Optional callback invoked when a hot reload attempt fails (previous valid snapshot is kept).
+pub type ConfigErrorCallback = (ConfigError) -> Unit
+
+struct ConfigStoreState {
+	current: Config
+	listeners: List[ConfigCallback]
+}
+
+/// Thread-safe snapshot container allowing concurrent readers and atomic swaps.
+/// Listeners are always invoked **outside** the internal lock to prevent deadlocks.
+pub struct ConfigStore {
+	state: ^ConfigStoreState
+	lock: Channel[Bool]
+}
+
+fun LockStore(lock: Channel[Bool]) {
+	_ = <-lock
+}
+
+fun UnlockStore(lock: Channel[Bool]) {
+	_ = lock.TrySend(true)
+}
+
+def ConfigStore {
+	pub fun New(initial: Config) -> ConfigStore {
+		let lock = Channel[Bool].New(1)
+		_ = lock.TrySend(true)
+		ConfigStore{
+			state: box ConfigStoreState{ current: initial.Clone(); listeners: [] }
+			lock: lock
+		}
+	}
+
+	/// Returns an isolated snapshot clone of the current configuration.
+	pub fun Get(self) -> Config {
+		LockStore(self.lock)
+		let snap = self.state.current.Clone()
+		UnlockStore(self.lock)
+		snap
+	}
+
+	/// Registers a listener invoked outside the lock on every successful `Swap`.
+	pub fun OnReload(self, cb: ConfigCallback) {
+		LockStore(self.lock)
+		self.state.listeners.Push(cb)
+		UnlockStore(self.lock)
+	}
+
+	/// Atomically replaces the active snapshot and notifies listeners strictly outside the lock.
+	pub fun Swap(self, next: Config) {
+		LockStore(self.lock)
+		self.state.current = next.Clone()
+		let cbs = List[ConfigCallback].WithCapacity(self.state.listeners.Len())
+		var i: I64 = 0
+		for i < self.state.listeners.Len() {
+			cbs.Push(self.state.listeners[i])
+			i += 1
+		}
+		UnlockStore(self.lock)
+
+		let notifySnap = next.Clone()
+		i = 0
+		for i < cbs.Len() {
+			cbs[i](notifySnap.Clone())
+			i += 1
+		}
+	}
+}
+
+fun WatchLoop(
+	evCh: Channel[fsnotify.WatchEvent],
+	stopCh: Channel[Bool],
+	doneCh: Channel[Bool],
+	store: ConfigStore,
+	reloadFn: () -> Config ! ConfigError,
+	onError: ?ConfigErrorCallback,
+) {
+	var running = true
+	for running {
+		select {
+			let _ = <-stopCh {
+				running = false
+			}
+			let evOpt = <-evCh {
+				match evOpt {
+					.Some(_) => {
+						match reloadFn() {
+							.Ok(nextCfg) => {
+								store.Swap(nextCfg)
+							}
+							.Err(err) => {
+								match onError {
+									.Some(cb) => cb(err)
+									.None => {}
+								}
+							}
+						}
+					}
+					.None => {
+						running = false
+					}
+				}
+			}
+		}
+	}
+	_ = doneCh.TrySend(true)
+}
+
+fun WatchFileLoop(
+	evCh: Channel[fsnotify.WatchEvent],
+	stopCh: Channel[Bool],
+	doneCh: Channel[Bool],
+	cfgPath: String,
+	store: ConfigStore,
+	errCh: Channel[String],
+) {
+	var running = true
+	for running {
+		select {
+			let _ = <-stopCh {
+				running = false
+			}
+			let evOpt = <-evCh {
+				match evOpt {
+					.Some(_) => {
+						let res = match ConfigBuilder.New().AddFile(cfgPath) {
+							.Ok(b) => b.Build()
+							.Err(e) => .Err(e)
+						}
+						match res {
+							.Ok(nextCfg) => store.Swap(nextCfg)
+							.Err(err) => {
+								_ = errCh.TrySend(err.ToString())
+							}
+						}
+					}
+					.None => {
+						running = false
+					}
+				}
+			}
+		}
+	}
+	_ = doneCh.TrySend(true)
+}
+
+/// Reloads a `ConfigStore` from `reloadFn` whenever any watched directory/file changes.
+pub struct ConfigWatcher {
+	watcher: fsnotify.Watcher
+	store: ConfigStore
+	stopCh: Channel[Bool]
+	doneCh: Channel[Bool]
+}
+
+def ConfigWatcher {
+	/// Starts watching `watchPath` with `debounceMs` debouncing and invokes `reloadFn` on change.
+	/// On reload error, the previous valid `Config` in `store` remains untouched.
+	pub fun Start(
+		watchPath: String,
+		pollIntervalMs: I64,
+		debounceMs: I64,
+		store: ConfigStore,
+		reloadFn: () -> Config ! ConfigError,
+		onError: ?ConfigErrorCallback,
+	) -> ConfigWatcher ! ConfigError {
+		let opts = fsnotify.WatchOptions{
+			recursive: false
+			pollIntervalMs: if pollIntervalMs > 0 {
+				pollIntervalMs
+			} else {
+				50
+			}
+			debounceMs: if debounceMs >= 0 { debounceMs } else { 50 }
+			followSymlinks: false
+			ignoreNames: []
+			limits: fsnotify.WatchLimits.Default()
+		}
+		let w = match fsnotify.Watcher.New(opts) {
+			.Ok(v) => v
+			.Err(e) => return .Err(ConfigError.At(.Watch, watchPath, e.ToString()))
+		}
+		match w.Add(watchPath) {
+			.Ok(_) => {}
+			.Err(e) => {
+				w.Close()
+				return .Err(ConfigError.At(.Watch, watchPath, e.ToString()))
+			}
+		}
+		let evCh = match w.Start() {
+			.Ok(ch) => ch
+			.Err(e) => {
+				w.Close()
+				return .Err(ConfigError.At(.Watch, watchPath, e.ToString()))
+			}
+		}
+		let stopCh = Channel[Bool].New(1)
+		let doneCh = Channel[Bool].New(1)
+		_ = spawn WatchLoop(evCh, stopCh, doneCh, store, reloadFn, onError)
+		.Ok(ConfigWatcher{
+			watcher: w
+			store: store
+			stopCh: stopCh
+			doneCh: doneCh
+		})
+	}
+
+	/// Starts watching `watchPath` and reloads `cfgPath` on change, sending errors to `errCh`.
+	pub fun StartFile(
+		watchPath: String,
+		cfgPath: String,
+		pollIntervalMs: I64,
+		debounceMs: I64,
+		store: ConfigStore,
+		errCh: Channel[String],
+	) -> ConfigWatcher ! ConfigError {
+		let opts = fsnotify.WatchOptions{
+			recursive: false
+			pollIntervalMs: if pollIntervalMs > 0 {
+				pollIntervalMs
+			} else {
+				50
+			}
+			debounceMs: if debounceMs >= 0 { debounceMs } else { 50 }
+			followSymlinks: false
+			ignoreNames: []
+			limits: fsnotify.WatchLimits.Default()
+		}
+		let w = match fsnotify.Watcher.New(opts) {
+			.Ok(v) => v
+			.Err(e) => return .Err(ConfigError.At(.Watch, watchPath, e.ToString()))
+		}
+		match w.Add(watchPath) {
+			.Ok(_) => {}
+			.Err(e) => {
+				w.Close()
+				return .Err(ConfigError.At(.Watch, watchPath, e.ToString()))
+			}
+		}
+		let evCh = match w.Start() {
+			.Ok(ch) => ch
+			.Err(e) => {
+				w.Close()
+				return .Err(ConfigError.At(.Watch, watchPath, e.ToString()))
+			}
+		}
+		let stopCh = Channel[Bool].New(1)
+		let doneCh = Channel[Bool].New(1)
+		_ = spawn WatchFileLoop(evCh, stopCh, doneCh, cfgPath, store, errCh)
+		.Ok(ConfigWatcher{
+			watcher: w
+			store: store
+			stopCh: stopCh
+			doneCh: doneCh
+		})
+	}
+
+	/// Stops the background reload loop and closes the underlying filesystem watcher.
+	pub fun Close(self) {
+		_ = self.stopCh.TrySend(true)
+		self.watcher.Close()
+		_ = <-self.doneCh
+	}
+}

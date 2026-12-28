@@ -1,0 +1,293 @@
+//! Layered configuration builder (Defaults -> Files/Sources -> Env prefix -> Overrides).
+
+import dotenv
+import std.json
+import toml
+import yaml
+
+/// Inserts `val` at `path` inside `root` (a `ConfigValue.Map`), creating intermediate maps as needed.
+fun SetDottedPath(
+	root: Map[String, ConfigValue],
+	path: String,
+	val: ConfigValue,
+	limits: ConfigLimits,
+) -> Unit ! ConfigError {
+	let parts = try SplitDottedPath(path)
+	if parts.Len() > limits.maxDepth {
+		return .Err(ConfigError.At(.LimitExceeded, path, "key path depth exceeds maxDepth"))
+	}
+	SetParts(root, parts, 0, val, path)
+}
+
+fun SetParts(
+	cur: Map[String, ConfigValue],
+	parts: List[String],
+	idx: I64,
+	val: ConfigValue,
+	fullPath: String,
+) -> Unit ! ConfigError {
+	let key = parts[idx]
+	if idx == parts.Len() - 1 {
+		cur.Set(key, val.Clone())
+		return .Ok(.())
+	}
+	let childMap = match cur.Get(key) {
+		.Some(existing) => {
+			match existing {
+				.Map(m) => m
+				_ => {
+					let m: Map[String, ConfigValue] = [:]
+					cur.Set(key, ConfigValue.Map(m))
+					m
+				}
+			}
+		}
+		.None => {
+			let m: Map[String, ConfigValue] = [:]
+			cur.Set(key, ConfigValue.Map(m))
+			m
+		}
+	}
+	SetParts(childMap, parts, idx + 1, val, fullPath)
+}
+
+/// Converts a prefixed environment variable name (e.g. `APP__DB__HOST` with prefix `"APP__"`
+/// and separator `"__"`) into a lowercased dotted path (`"db.host"`).
+pub fun MapEnvKeyToPath(key: String, prefix: String, sep: String) -> ?String {
+	if prefix.Len() > 0 && !key.StartsWith(prefix) {
+		return .None
+	}
+	let rest = key.Slice(prefix.Len(), key.Len())
+	if rest.Len() == 0 {
+		return .None
+	}
+	let effSep = if sep.Len() > 0 { sep } else { "__" }
+	let sb = StringBuilder.WithCapacity(rest.Len())
+	let n = rest.Len()
+	let sn = effSep.Len()
+	var i: I64 = 0
+	var lastWasDot = true
+	for i < n {
+		if n - i >= sn && rest.Slice(i, i + sn) == effSep {
+			if !lastWasDot {
+				sb.AppendByte(b'.')
+				lastWasDot = true
+			}
+			i += sn
+		} else {
+			var b = rest.ByteAt(i)
+			if b >= b'A' && b <= b'Z' {
+				b += 32u8
+			}
+			sb.AppendByte(b)
+			lastWasDot = false
+			i += 1
+		}
+	}
+	let out = sb.Build()
+	if out.Len() == 0 || out.EndsWith(".") {
+		return .None
+	}
+	.Some(out)
+}
+
+enum SourceKind {
+	Toml(String)
+	Yaml(String)
+	Json(String)
+	DotEnv(String)
+	EnvMap(String, String, Map[String, String])
+	Override(String, ConfigValue)
+}
+
+/// Builder that merges layered sources with explicit precedence:
+/// `Defaults -> Toml/Yaml/Json/DotEnv (in registration order) -> Env -> Overrides`.
+pub struct ConfigBuilder {
+	limits: ConfigLimits
+	defaults: Map[String, ConfigValue]
+	sources: List[SourceKind]
+	envSources: List[SourceKind]
+	overrides: List[SourceKind]
+	secretKeys: List[String]
+}
+
+def ConfigBuilder {
+	pub fun New() -> ConfigBuilder {
+		let d: Map[String, ConfigValue] = [:]
+		ConfigBuilder{
+			limits: ConfigLimits.Default()
+			defaults: d
+			sources: []
+			envSources: []
+			overrides: []
+			secretKeys: []
+		}
+	}
+
+	pub fun WithLimits(self, limits: ConfigLimits) -> ConfigBuilder ! ConfigError {
+		try limits.Validate()
+		var next = self
+		next.limits = limits
+		.Ok(next)
+	}
+
+	pub fun MarkSecret(self, pathOrKey: String) -> ConfigBuilder {
+		self.secretKeys.Push(pathOrKey)
+		self
+	}
+
+	pub fun AddDefault(self, path: String, val: ConfigValue) -> ConfigBuilder ! ConfigError {
+		try SetDottedPath(self.defaults, path, val, self.limits)
+		.Ok(self)
+	}
+
+	pub fun AddDefaultStr(self, path: String, val: String) -> ConfigBuilder ! ConfigError {
+		self.AddDefault(path, ConfigValue.Str(val))
+	}
+
+	pub fun AddDefaultI64(self, path: String, val: I64) -> ConfigBuilder ! ConfigError {
+		self.AddDefault(path, ConfigValue.Int(val))
+	}
+
+	pub fun AddDefaultBool(self, path: String, val: Bool) -> ConfigBuilder ! ConfigError {
+		self.AddDefault(path, ConfigValue.Bool(val))
+	}
+
+	pub fun AddToml(self, src: String) -> ConfigBuilder {
+		self.sources.Push(SourceKind.Toml(src))
+		self
+	}
+
+	pub fun AddYaml(self, src: String) -> ConfigBuilder {
+		self.sources.Push(SourceKind.Yaml(src))
+		self
+	}
+
+	pub fun AddJson(self, src: String) -> ConfigBuilder {
+		self.sources.Push(SourceKind.Json(src))
+		self
+	}
+
+	pub fun AddDotEnv(self, src: String) -> ConfigBuilder {
+		self.sources.Push(SourceKind.DotEnv(src))
+		self
+	}
+
+	/// Maps entries in `envMap` starting with `prefix` (splitting nested keys on `sep`, default `"__"`).
+	pub fun AddEnvMap(self, prefix: String, sep: String, envMap: Map[String, String]) -> ConfigBuilder {
+		let copy: Map[String, String] = [:]
+		for k, v in envMap {
+			copy.Set(k, v)
+		}
+		self.envSources.Push(SourceKind.EnvMap(prefix, sep, copy))
+		self
+	}
+
+	pub fun AddOverride(self, path: String, val: ConfigValue) -> ConfigBuilder {
+		self.overrides.Push(SourceKind.Override(path, val.Clone()))
+		self
+	}
+
+	pub fun AddOverrideStr(self, path: String, val: String) -> ConfigBuilder {
+		self.AddOverride(path, ConfigValue.Str(val))
+	}
+
+	/// Builds an immutable `Config` snapshot by merging all configured layers in priority order.
+	pub fun Build(self) -> Config ! ConfigError {
+		try self.limits.Validate()
+		var tree = ConfigValue.Map(self.defaults).Clone()
+
+		var i: I64 = 0
+		for i < self.sources.Len() {
+			let overlay = match self.sources[i] {
+				.Toml(src) => {
+					let parsed = match toml.Parse(src) {
+						.Ok(v) => v
+						.Err(e) => return .Err(ConfigError.New(.Parse, "TOML parse error: " + e.ToString()))
+					}
+					try FromTomlValue(parsed, 0, self.limits)
+				}
+				.Yaml(src) => {
+					let parsed = match yaml.Parse(src) {
+						.Ok(v) => v
+						.Err(e) => return .Err(ConfigError.New(.Parse, "YAML parse error: " + e.ToString()))
+					}
+					try FromYamlValue(parsed, 0, self.limits)
+				}
+				.Json(src) => {
+					let opts = json.ParseConfig{ allowDuplicateKeys: false; maxDepth: self.limits.maxDepth }
+					let parsed = match json.ParseWith(src, opts) {
+						.Ok(v) => v
+						.Err(e) => return .Err(ConfigError.New(.Parse, "JSON parse error: " + e.ToString()))
+					}
+					try FromJsonValue(parsed, 0, self.limits)
+				}
+				.DotEnv(src) => {
+					let parsed = match dotenv.ParseStrict(src) {
+						.Ok(m) => m
+						.Err(e) => return .Err(ConfigError.New(.Parse, "dotenv parse error: " + e))
+					}
+					let out: Map[String, ConfigValue] = [:]
+					for k, v in parsed {
+						let mapped = match MapEnvKeyToPath(k, "", "__") {
+							.Some(p) => p
+							.None => AsciiLower(k)
+						}
+						try SetDottedPath(out, mapped, ParseScalarText(v), self.limits)
+					}
+					ConfigValue.Map(out)
+				}
+				_ => ConfigValue.EmptyMap()
+			}
+			tree = try MergeValues(tree, overlay, 0, self.limits)
+			i += 1
+		}
+
+		i = 0
+		for i < self.envSources.Len() {
+			match self.envSources[i] {
+				.EnvMap(prefix, sep, envMap) => {
+					let out: Map[String, ConfigValue] = [:]
+					for k, v in envMap {
+						match MapEnvKeyToPath(k, prefix, sep) {
+							.Some(path) => {
+								try SetDottedPath(out, path, ParseScalarText(v), self.limits)
+							}
+							.None => {}
+						}
+					}
+					tree = try MergeValues(tree, ConfigValue.Map(out), 0, self.limits)
+				}
+				_ => {}
+			}
+			i += 1
+		}
+
+		match tree {
+			.Map(rootMap) => {
+				i = 0
+				for i < self.overrides.Len() {
+					match self.overrides[i] {
+						.Override(path, val) => {
+							try SetDottedPath(rootMap, path, val, self.limits)
+						}
+						_ => {}
+					}
+					i += 1
+				}
+			}
+			_ => {}
+		}
+
+		var keyCount: I64 = 0
+		try ValidateTreeLimits(tree, 0, self.limits, var keyCount)
+
+		let secrets = List[String].WithCapacity(self.secretKeys.Len())
+		i = 0
+		for i < self.secretKeys.Len() {
+			secrets.Push(self.secretKeys[i])
+			i += 1
+		}
+		.Ok(Config{ root: tree; secretKeys: secrets })
+	}
+}

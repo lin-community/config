@@ -1,0 +1,75 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+@Bench
+fun BenchGetDottedPath(b: ^testing.Bench) {
+	let cfg = match ConfigBuilder.New()
+		.AddToml("""
+			[server]
+			host = "127.0.0.1"
+			port = 8080
+			[server.tls]
+			enabled = true
+			[db.pool]
+			max_conns = 32
+
+			""")
+		.Build() {
+		.Ok(c) => c
+		.Err(_) => Config.Empty()
+	}
+	let paths = ["server.host", "server.port", "server.tls.enabled", "db.pool.max_conns"]
+	let state: List[I64] = [0]
+	b.Iter { =>
+		let p = paths[state[0] & 3]
+		state[0] = state[0] + 1
+		match cfg.Get(p) {
+			.Some(v) => b.Keep(v.TypeName().Len())
+			.None => b.Keep(0)
+		}
+	}
+}
+
+@Bench
+fun BenchMergeAndBuildTomlYamlEnv(b: ^testing.Bench) {
+	let tomlSrc = """
+		[server]
+		host = "127.0.0.1"
+		port = 8080
+		[db]
+		host = "localhost"
+		port = 5432
+
+		"""
+	let yamlSrc = "db:\n  pool: 16\n  ssl: true\nfeature:\n  alpha: true\n"
+	let envMap: Map[String, String] = [:]
+	envMap.Set("APP__SERVER__PORT", "9090")
+	envMap.Set("APP__DB__HOST", "db.internal")
+	b.Iter { =>
+		let res = ConfigBuilder.New()
+			.AddToml(tomlSrc)
+			.AddYaml(yamlSrc)
+			.AddEnvMap("APP__", "__", envMap)
+			.Build()
+		match res {
+			.Ok(c) => b.Keep(c.GetI64Or("server.port", 0))
+			.Err(_) => b.Keep(-1)
+		}
+	}
+}
+
+@Bench
+fun BenchRedactConfig(b: ^testing.Bench) {
+	let cfg = match ConfigBuilder.New()
+		.AddJson(#"{"server":{"host":"127.0.0.1","port":8080},"db":{"user":"app","password":"secret"},"auth":{"api_key":"k123","token":"t456"}}"#)
+		.Build() {
+		.Ok(c) => c
+		.Err(_) => Config.Empty()
+	}
+	let extra = ["custom.key"]
+	b.Iter { =>
+		let safe = cfg.Redact(extra)
+		b.Keep(safe.GetStringOr("db.password", "").Len())
+	}
+}

@@ -1,0 +1,84 @@
+//! Structured error types with dotted-path context for `config`.
+
+/// Error categories returned by `config` loading, querying, and hot reload.
+pub enum ConfigErrorKind {
+	Parse
+	Io
+	MissingKey
+	TypeMismatch
+	InvalidValue
+	LimitExceeded
+	Watch
+}
+
+def ConfigErrorKind: Eq {
+	pub fun Eq(self, other: ConfigErrorKind) -> Bool {
+		match self {
+			.Parse => match other {
+				.Parse => true
+				_ => false
+			}
+			.Io => match other {
+				.Io => true
+				_ => false
+			}
+			.MissingKey => match other {
+				.MissingKey => true
+				_ => false
+			}
+			.TypeMismatch => match other {
+				.TypeMismatch => true
+				_ => false
+			}
+			.InvalidValue => match other {
+				.InvalidValue => true
+				_ => false
+			}
+			.LimitExceeded => match other {
+				.LimitExceeded => true
+				_ => false
+			}
+			.Watch => match other {
+				.Watch => true
+				_ => false
+			}
+		}
+	}
+
+	pub fun ToString(self) -> String {
+		match self {
+			.Parse => "Parse"
+			.Io => "Io"
+			.MissingKey => "MissingKey"
+			.TypeMismatch => "TypeMismatch"
+			.InvalidValue => "InvalidValue"
+			.LimitExceeded => "LimitExceeded"
+			.Watch => "Watch"
+		}
+	}
+}
+
+/// Configuration error carrying category, optional dotted key path, and detail message.
+pub struct ConfigError {
+	pub kind: ConfigErrorKind
+	pub path: String = ""
+	pub message: String
+}
+
+def ConfigError {
+	pub fun New(kind: ConfigErrorKind, message: String) -> ConfigError {
+		ConfigError{ kind: kind; path: ""; message: message }
+	}
+
+	pub fun At(kind: ConfigErrorKind, path: String, message: String) -> ConfigError {
+		ConfigError{ kind: kind; path: path; message: message }
+	}
+
+	pub fun ToString(self) -> String {
+		if self.path.Len() > 0 {
+			"config[" + self.kind.ToString() + "] at '" + self.path + "': " + self.message
+		} else {
+			"config[" + self.kind.ToString() + "]: " + self.message
+		}
+	}
+}

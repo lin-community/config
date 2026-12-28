@@ -1,0 +1,425 @@
+//! Immutable configuration value tree, format converters, scalar coercion, and duration parsing.
+
+import core.math
+import std.json
+import std.strings
+import toml
+import yaml
+
+/// Resource budgets enforced during configuration parsing, merging, and path insertion.
+pub struct ConfigLimits {
+	pub maxDepth: I64 = 32
+	pub maxKeys: I64 = 4096
+	pub maxFileBytes: I64 = 4194304
+}
+
+def ConfigLimits {
+	pub fun Default() -> ConfigLimits {
+		ConfigLimits{}
+	}
+
+	pub fun Validate(self) -> Unit ! ConfigError {
+		if self.maxDepth <= 0 {
+			return .Err(ConfigError.New(.InvalidValue, "maxDepth must be > 0"))
+		}
+		if self.maxKeys <= 0 {
+			return .Err(ConfigError.New(.InvalidValue, "maxKeys must be > 0"))
+		}
+		if self.maxFileBytes <= 0 {
+			return .Err(ConfigError.New(.InvalidValue, "maxFileBytes must be > 0"))
+		}
+		.Ok(.())
+	}
+}
+
+/// Immutable typed value node stored inside a `Config` snapshot.
+pub enum ConfigValue {
+	Null
+	Bool(Bool)
+	Int(I64)
+	Float(F64)
+	Str(String)
+	List(List[ConfigValue])
+	Map(Map[String, ConfigValue])
+}
+
+def ConfigValue {
+	pub fun TypeName(self) -> String {
+		match self {
+			.Null => "null"
+			.Bool(_) => "bool"
+			.Int(_) => "int"
+			.Float(_) => "float"
+			.Str(_) => "string"
+			.List(_) => "list"
+			.Map(_) => "map"
+		}
+	}
+
+	pub fun EmptyMap() -> ConfigValue {
+		let m: Map[String, ConfigValue] = [:]
+		ConfigValue.Map(m)
+	}
+
+	/// Deep-clones a `ConfigValue` tree so snapshots remain strictly isolated from mutations.
+	pub fun Clone(self) -> ConfigValue {
+		match self {
+			.Null => ConfigValue.Null
+			.Bool(b) => ConfigValue.Bool(b)
+			.Int(n) => ConfigValue.Int(n)
+			.Float(f) => ConfigValue.Float(f)
+			.Str(s) => ConfigValue.Str(s)
+			.List(items) => {
+				let out = List[ConfigValue].WithCapacity(items.Len())
+				var i: I64 = 0
+				for i < items.Len() {
+					out.Push(items[i].Clone())
+					i += 1
+				}
+				ConfigValue.List(out)
+			}
+			.Map(m) => {
+				let out: Map[String, ConfigValue] = [:]
+				for k, v in m {
+					out.Set(k, v.Clone())
+				}
+				ConfigValue.Map(out)
+			}
+		}
+	}
+}
+
+/// Deep-merges `overlay` on top of `base` (maps merge recursively; other types replace).
+pub fun MergeValues(
+	base: ConfigValue,
+	overlay: ConfigValue,
+	depth: I64,
+	limits: ConfigLimits,
+) -> ConfigValue ! ConfigError {
+	if depth > limits.maxDepth {
+		return .Err(ConfigError.New(.LimitExceeded, "configuration nesting exceeds maxDepth"))
+	}
+	match base {
+		.Map(bm) => {
+			match overlay {
+				.Map(om) => {
+					let merged: Map[String, ConfigValue] = [:]
+					for k, v in bm {
+						merged.Set(k, v.Clone())
+					}
+					for k, ov in om {
+						match merged.Get(k) {
+							.Some(bv) => {
+								let next = try MergeValues(bv, ov, depth + 1, limits)
+								merged.Set(k, next)
+							}
+							.None => {
+								merged.Set(k, ov.Clone())
+							}
+						}
+					}
+					.Ok(ConfigValue.Map(merged))
+				}
+				_ => .Ok(overlay.Clone())
+			}
+		}
+		_ => .Ok(overlay.Clone())
+	}
+}
+
+/// Counts total map keys recursively while enforcing `maxDepth` and `maxKeys`.
+pub fun ValidateTreeLimits(v: ConfigValue, depth: I64, limits: ConfigLimits, var keyCount: I64) -> Unit ! ConfigError {
+	if depth > limits.maxDepth {
+		return .Err(ConfigError.New(.LimitExceeded, "configuration nesting exceeds maxDepth"))
+	}
+	match v {
+		.Float(f) => {
+			if !math.IsFinite(f) {
+				return .Err(ConfigError.New(.InvalidValue, "non-finite float in configuration"))
+			}
+		}
+		.List(items) => {
+			var i: I64 = 0
+			for i < items.Len() {
+				try ValidateTreeLimits(items[i], depth + 1, limits, var keyCount)
+				i += 1
+			}
+		}
+		.Map(m) => {
+			for _, val in m {
+				keyCount += 1
+				if keyCount > limits.maxKeys {
+					return .Err(ConfigError.New(.LimitExceeded, "configuration key count exceeds maxKeys"))
+				}
+				try ValidateTreeLimits(val, depth + 1, limits, var keyCount)
+			}
+		}
+		_ => {}
+	}
+	.Ok(.())
+}
+
+/// Converts a parsed `toml.Value` into a `ConfigValue`.
+pub fun FromTomlValue(v: toml.Value, depth: I64, limits: ConfigLimits) -> ConfigValue ! ConfigError {
+	if depth > limits.maxDepth {
+		return .Err(ConfigError.New(.LimitExceeded, "TOML nesting exceeds maxDepth"))
+	}
+	match v {
+		.Str(s) => .Ok(ConfigValue.Str(s))
+		.Int(n) => .Ok(ConfigValue.Int(n))
+		.Float(f) => {
+			if !math.IsFinite(f) {
+				return .Err(ConfigError.New(.InvalidValue, "non-finite TOML float"))
+			}
+			.Ok(ConfigValue.Float(f))
+		}
+		.Bool(b) => .Ok(ConfigValue.Bool(b))
+		.Datetime(dt) => .Ok(ConfigValue.Str(dt))
+		.Array(items) => {
+			let out = List[ConfigValue].WithCapacity(items.Len())
+			var i: I64 = 0
+			for i < items.Len() {
+				out.Push(try FromTomlValue(items[i], depth + 1, limits))
+				i += 1
+			}
+			.Ok(ConfigValue.List(out))
+		}
+		.Table(tbl) => {
+			let out: Map[String, ConfigValue] = [:]
+			for k, val in tbl {
+				out.Set(k, try FromTomlValue(val, depth + 1, limits))
+			}
+			.Ok(ConfigValue.Map(out))
+		}
+	}
+}
+
+/// Converts a parsed `yaml.Value` into a `ConfigValue`.
+pub fun FromYamlValue(v: yaml.Value, depth: I64, limits: ConfigLimits) -> ConfigValue ! ConfigError {
+	if depth > limits.maxDepth {
+		return .Err(ConfigError.New(.LimitExceeded, "YAML nesting exceeds maxDepth"))
+	}
+	match v {
+		.Null => .Ok(ConfigValue.Null)
+		.Bool(b) => .Ok(ConfigValue.Bool(b))
+		.Int(n) => .Ok(ConfigValue.Int(n))
+		.Float(f) => {
+			if !math.IsFinite(f) {
+				return .Err(ConfigError.New(.InvalidValue, "non-finite YAML float"))
+			}
+			.Ok(ConfigValue.Float(f))
+		}
+		.Str(s) => .Ok(ConfigValue.Str(s))
+		.Seq(items) => {
+			let out = List[ConfigValue].WithCapacity(items.Len())
+			var i: I64 = 0
+			for i < items.Len() {
+				out.Push(try FromYamlValue(items[i], depth + 1, limits))
+				i += 1
+			}
+			.Ok(ConfigValue.List(out))
+		}
+		.Map(m) => {
+			let out: Map[String, ConfigValue] = [:]
+			for k, val in m {
+				out.Set(k, try FromYamlValue(val, depth + 1, limits))
+			}
+			.Ok(ConfigValue.Map(out))
+		}
+	}
+}
+
+/// Converts a parsed `std.json.Value` into a `ConfigValue`.
+pub fun FromJsonValue(v: json.Value, depth: I64, limits: ConfigLimits) -> ConfigValue ! ConfigError {
+	if depth > limits.maxDepth {
+		return .Err(ConfigError.New(.LimitExceeded, "JSON nesting exceeds maxDepth"))
+	}
+	match v {
+		.Null => .Ok(ConfigValue.Null)
+		.Bool(b) => .Ok(ConfigValue.Bool(b))
+		.Int(n) => .Ok(ConfigValue.Int(n))
+		.Float(f) => {
+			if !math.IsFinite(f) {
+				return .Err(ConfigError.New(.InvalidValue, "non-finite JSON float"))
+			}
+			.Ok(ConfigValue.Float(f))
+		}
+		.Str(s) => .Ok(ConfigValue.Str(s))
+		.Arr(items) => {
+			let out = List[ConfigValue].WithCapacity(items.Len())
+			var i: I64 = 0
+			for i < items.Len() {
+				out.Push(try FromJsonValue(items[i], depth + 1, limits))
+				i += 1
+			}
+			.Ok(ConfigValue.List(out))
+		}
+		.Obj(m) => {
+			let out: Map[String, ConfigValue] = [:]
+			for k, val in m {
+				out.Set(k, try FromJsonValue(val, depth + 1, limits))
+			}
+			.Ok(ConfigValue.Map(out))
+		}
+	}
+}
+
+fun AsciiLower(s: String) -> String {
+	let n = s.Len()
+	var needs = false
+	var i: I64 = 0
+	for i < n {
+		let b = s.ByteAt(i)
+		if b >= b'A' && b <= b'Z' {
+			needs = true
+			break
+		}
+		i += 1
+	}
+	if !needs {
+		return s
+	}
+	let sb = StringBuilder.WithCapacity(n)
+	i = 0
+	for i < n {
+		let b = s.ByteAt(i)
+		if b >= b'A' && b <= b'Z' {
+			sb.AppendByte(b + 32u8)
+		} else {
+			sb.AppendByte(b)
+		}
+		i += 1
+	}
+	sb.Build()
+}
+
+fun ParseStrictI64(s: String) -> ?I64 {
+	let n = s.Len()
+	if n == 0 {
+		return .None
+	}
+	var i: I64 = 0
+	var neg = false
+	if s.ByteAt(0) == b'-' {
+		neg = true
+		i = 1
+	} else if s.ByteAt(0) == b'+' {
+		i = 1
+	}
+	if i >= n {
+		return .None
+	}
+	// Reject leading zeros on multi-digit ints (e.g. "007" stays a string).
+	if n - i > 1 && s.ByteAt(i) == b'0' {
+		return .None
+	}
+	let maxDiv10: I64 = 922337203685477580
+	var acc: I64 = 0
+	for i < n {
+		let b = s.ByteAt(i)
+		if b < b'0' || b > b'9' {
+			return .None
+		}
+		let d = (b - b'0') as I64
+		if !neg {
+			if acc > maxDiv10 || (acc == maxDiv10 && d > 7) {
+				return .None
+			}
+			acc = acc * 10 + d
+		} else {
+			if acc > maxDiv10 || (acc == maxDiv10 && d > 8) {
+				return .None
+			}
+			if acc == maxDiv10 && d == 8 {
+				return .Some(-9223372036854775807 - 1)
+			}
+			acc = acc * 10 + d
+		}
+		i += 1
+	}
+	.Some(if neg { -acc } else { acc })
+}
+
+/// Coerces raw `.env` / environment text into `Bool`, `Int`, `Float`, or `Str`.
+pub fun ParseScalarText(raw: String) -> ConfigValue {
+	let lower = AsciiLower(raw)
+	if lower == "true" {
+		return ConfigValue.Bool(true)
+	}
+	if lower == "false" {
+		return ConfigValue.Bool(false)
+	}
+	match ParseStrictI64(raw) {
+		.Some(v) => return ConfigValue.Int(v)
+		.None => {}
+	}
+	if raw.Contains(".") || raw.Contains("e") || raw.Contains("E") {
+		match math.ParseF64(raw.Bytes()) {
+			.Some(f) => {
+				if math.IsFinite(f) {
+					return ConfigValue.Float(f)
+				}
+			}
+			.None => {}
+		}
+	}
+	ConfigValue.Str(raw)
+}
+
+/// Parses a duration string (e.g. `"500ms"`, `"2s"`, `"5m"`, `"1h30m"`) into milliseconds.
+/// Rejects empty, negative, unknown units, and `I64` overflow.
+pub fun ParseDurationMs(raw: String) -> I64 ! ConfigError {
+	let s = raw.Trim()
+	let n = s.Len()
+	if n == 0 {
+		return .Err(ConfigError.New(.InvalidValue, "duration must not be empty"))
+	}
+	var i: I64 = 0
+	var totalMs: I64 = 0
+	let maxI64: I64 = 9223372036854775807
+	var seenPart = false
+	for i < n {
+		let numStart = i
+		var num: I64 = 0
+		for i < n && s.ByteAt(i) >= b'0' && s.ByteAt(i) <= b'9' {
+			let d = (s.ByteAt(i) - b'0') as I64
+			if num > (maxI64 - d) / 10 {
+				return .Err(ConfigError.New(.InvalidValue, "duration overflows I64: " + raw))
+			}
+			num = num * 10 + d
+			i += 1
+		}
+		if i == numStart {
+			return .Err(ConfigError.New(.InvalidValue, "expected numeric value in duration: " + raw))
+		}
+		let unitStart = i
+		for i < n && (s.ByteAt(i) < b'0' || s.ByteAt(i) > b'9') {
+			i += 1
+		}
+		let unit = s.Slice(unitStart, i)
+		let mult: I64 = if unit == "ms" {
+			1
+		} else if unit == "s" {
+			1000
+		} else if unit == "m" {
+			60000
+		} else if unit == "h" {
+			3600000
+		} else {
+			return .Err(ConfigError.New(.InvalidValue, "unsupported duration unit '" + unit + "' in: " + raw))
+		}
+		if num > maxI64 / mult {
+			return .Err(ConfigError.New(.InvalidValue, "duration overflows I64: " + raw))
+		}
+		let partMs = num * mult
+		if totalMs > maxI64 - partMs {
+			return .Err(ConfigError.New(.InvalidValue, "duration overflows I64: " + raw))
+		}
+		totalMs += partMs
+		seenPart = true
+	}
+	if !seenPart {
+		return .Err(ConfigError.New(.InvalidValue, "duration must contain at least one unit: " + raw))
+	}
+	.Ok(totalMs)
+}

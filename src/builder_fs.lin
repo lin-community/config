@@ -1,0 +1,75 @@
+//! Filesystem & OS environment extensions for `ConfigBuilder`.
+
+@file:When(BuildTarget.HAS_FS)
+
+import std.fs
+import std.os
+
+fun DetectFileFormat(path: String) -> ?String {
+	let lower = AsciiLower(path)
+	if lower.EndsWith(".toml") {
+		return .Some("toml")
+	}
+	if lower.EndsWith(".yaml") || lower.EndsWith(".yml") {
+		return .Some("yaml")
+	}
+	if lower.EndsWith(".json") {
+		return .Some("json")
+	}
+	if lower.EndsWith(".env") || lower == ".env" || lower.EndsWith("/.env") {
+		return .Some("dotenv")
+	}
+	.None
+}
+
+def ConfigBuilder {
+	/// Reads a config file (`.toml`, `.yaml`, `.yml`, `.json`, or `.env`), enforcing `maxFileBytes`.
+	pub fun AddFile(self, path: String) -> ConfigBuilder ! ConfigError {
+		if path.Len() == 0 {
+			return .Err(ConfigError.New(.Io, "config file path must not be empty"))
+		}
+		let fmt = match DetectFileFormat(path) {
+			.Some(f) => f
+			.None => return .Err(ConfigError.At(.InvalidValue, path, "unsupported config file extension"))
+		}
+		let meta = match fs.Stat(path) {
+			.Ok(m) => m
+			.Err(e) => return .Err(ConfigError.At(.Io, path, "failed to stat config file: " + e.ToString()))
+		}
+		if meta.size > self.limits.maxFileBytes {
+			return .Err(ConfigError.At(.LimitExceeded, path, "config file exceeds maxFileBytes"))
+		}
+		let text = match fs.ReadText(path) {
+			.Ok(s) => s
+			.Err(e) => return .Err(ConfigError.At(.Io, path, "failed to read config file: " + e.ToString()))
+		}
+		if text.Len() > self.limits.maxFileBytes {
+			return .Err(ConfigError.At(.LimitExceeded, path, "config file exceeds maxFileBytes"))
+		}
+		if fmt == "toml" {
+			return .Ok(self.AddToml(text))
+		}
+		if fmt == "yaml" {
+			return .Ok(self.AddYaml(text))
+		}
+		if fmt == "json" {
+			return .Ok(self.AddJson(text))
+		}
+		.Ok(self.AddDotEnv(text))
+	}
+
+	/// Looks up an explicit list of OS environment variable names and layers any present values.
+	pub fun AddEnvKeys(self, prefix: String, sep: String, keys: List[String]) -> ConfigBuilder {
+		let found: Map[String, String] = [:]
+		var i: I64 = 0
+		for i < keys.Len() {
+			let k = keys[i]
+			match os.LookupEnv(k) {
+				.Some(v) => found.Set(k, v)
+				.None => {}
+			}
+			i += 1
+		}
+		self.AddEnvMap(prefix, sep, found)
+	}
+}
