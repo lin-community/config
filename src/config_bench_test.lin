@@ -73,3 +73,19 @@ fun BenchRedactConfig(b: ^testing.Bench) {
 		b.Keep(safe.GetStringOr("db.password", "").Len())
 	}
 }
+
+@Bench
+fun BenchFormatSummaryInto(b: ^testing.Bench) {
+	let cfg = match ConfigBuilder.New()
+		.AddJson(#"{"server":{"host":"127.0.0.1","port":8080},"db":{"user":"app","password":"secret"},"auth":{"api_key":"k123","token":"t456"}}"#)
+		.Build() {
+		.Ok(c) => c
+		.Err(_) => Config.Empty()
+	}
+	let sb = StringBuilder.WithCapacity(256)
+	b.Iter { =>
+		sb.Clear()
+		cfg.FormatSummaryInto(sb)
+		b.Keep(sb.Len())
+	}
+}

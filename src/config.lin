@@ -30,24 +30,141 @@ pub fun SplitDottedPath(path: String) -> List[String] ! ConfigError {
 	.Ok(parts)
 }
 
-/// Returns `true` when `key` looks sensitive (password, secret, token, api_key, private_key, etc.).
-pub fun IsSensitiveKey(key: String) -> Bool {
-	let lower = AsciiLower(key)
-	lower.Contains("password") || lower.Contains("passwd") || lower.Contains("passphrase") ||
-		lower.Contains("secret") || lower.Contains("token") || lower.Contains("api_key") ||
-		lower.Contains("api-key") || lower.Contains("apikey") || lower.Contains("private_key") ||
-		lower.Contains("private-key") || lower.Contains("access_key") ||
-		lower.Contains("access-key") || lower.Contains("credential") ||
-		lower.Contains("authorization") || lower.Contains("bearer")
+@Inline
+@NoGC
+fun AsciiLowerByte(b: U8) -> U8 {
+	if b >= b'A' && b <= b'Z' { b + 32u8 } else { b }
 }
 
-fun IsExtraSecret(path: String, key: String, extra: List[String]) -> Bool {
-	let lowerPath = AsciiLower(path)
-	let lowerKey = AsciiLower(key)
+@Inline
+@NoGC
+fun MatchesLowerLitAt(bs: Slice[U8], pos: I64, lit: String) -> Bool {
+	let lLen = lit.Len()
+	if pos + lLen > bs.Len() {
+		return false
+	}
+	let lbs = lit.Bytes()
+	var i: I64 = 1
+	for i < lLen {
+		if AsciiLowerByte(bs[pos + i]) != lbs[i] {
+			return false
+		}
+		i += 1
+	}
+	true
+}
+
+@Inline
+@NoGC
+fun EqualsLower(s: String, lowerTarget: String) -> Bool {
+	let bs = s.Bytes()
+	let n = bs.Len()
+	if n != lowerTarget.Len() {
+		return false
+	}
+	let tbs = lowerTarget.Bytes()
 	var i: I64 = 0
-	for i < extra.Len() {
-		let target = AsciiLower(extra[i])
-		if target.Len() > 0 && (lowerPath == target || lowerKey == target) {
+	for i < n {
+		if AsciiLowerByte(bs[i]) != tbs[i] {
+			return false
+		}
+		i += 1
+	}
+	true
+}
+
+@Inline
+@NoGC
+fun PathDotKeyEqualsLower(prefix: String, key: String, lowerTarget: String) -> Bool {
+	let pLen = prefix.Len()
+	let kLen = key.Len()
+	if pLen == 0 {
+		return EqualsLower(key, lowerTarget)
+	}
+	if pLen + 1 + kLen != lowerTarget.Len() {
+		return false
+	}
+	let tbs = lowerTarget.Bytes()
+	if tbs[pLen] != b'.' {
+		return false
+	}
+	let pbs = prefix.Bytes()
+	var i: I64 = 0
+	for i < pLen {
+		if AsciiLowerByte(pbs[i]) != tbs[i] {
+			return false
+		}
+		i += 1
+	}
+	let kbs = key.Bytes()
+	var j: I64 = 0
+	for j < kLen {
+		if AsciiLowerByte(kbs[j]) != tbs[pLen + 1 + j] {
+			return false
+		}
+		j += 1
+	}
+	true
+}
+
+/// Returns `true` when `key` looks sensitive (password, secret, token, api_key, private_key, etc.).
+@NoGC
+pub fun IsSensitiveKey(key: String) -> Bool {
+	let bs = key.Bytes()
+	let n = bs.Len()
+	if n < 5 {
+		return false
+	}
+	let limit = n - 5
+	var i: I64 = 0
+	for i <= limit {
+		let c = AsciiLowerByte(bs[i])
+		if c == b'p' {
+			if MatchesLowerLitAt(bs, i, "password") || MatchesLowerLitAt(bs, i, "passwd") ||
+					MatchesLowerLitAt(bs, i, "passphrase") ||
+					MatchesLowerLitAt(bs, i, "private_key") ||
+					MatchesLowerLitAt(bs, i, "private-key") {
+				return true
+			}
+		} else if c == b's' {
+			if MatchesLowerLitAt(bs, i, "secret") {
+				return true
+			}
+		} else if c == b't' {
+			if MatchesLowerLitAt(bs, i, "token") {
+				return true
+			}
+		} else if c == b'a' {
+			if MatchesLowerLitAt(bs, i, "api_key") || MatchesLowerLitAt(bs, i, "api-key") ||
+					MatchesLowerLitAt(bs, i, "apikey") || MatchesLowerLitAt(bs, i, "access_key") ||
+					MatchesLowerLitAt(bs, i, "access-key") ||
+					MatchesLowerLitAt(bs, i, "authorization") {
+				return true
+			}
+		} else if c == b'c' {
+			if MatchesLowerLitAt(bs, i, "credential") {
+				return true
+			}
+		} else if c == b'b' {
+			if MatchesLowerLitAt(bs, i, "bearer") {
+				return true
+			}
+		}
+		i += 1
+	}
+	false
+}
+
+@NoGC
+fun IsExtraSecretLowered(curPath: String, key: String, loweredExtra: List[String]) -> Bool {
+	let n = loweredExtra.Len()
+	if n == 0 {
+		return false
+	}
+	var i: I64 = 0
+	for i < n {
+		let target = loweredExtra[i]
+		if target.Len() > 0 && (EqualsLower(key, target) || PathDotKeyEqualsLower(curPath, key, target)) {
 			return true
 		}
 		i += 1
@@ -55,20 +172,28 @@ fun IsExtraSecret(path: String, key: String, extra: List[String]) -> Bool {
 	false
 }
 
-fun RedactValue(v: ConfigValue, curPath: String, extra: List[String]) -> ConfigValue {
+fun RedactValue(v: ConfigValue, curPath: String, loweredExtra: List[String]) -> ConfigValue {
+	let hasExtra = loweredExtra.Len() > 0
 	match v {
 		.Map(m) => {
-			let out: Map[String, ConfigValue] = [:]
+			let out = Map[String, ConfigValue].WithCapacity(m.Len())
 			for k, child in m {
-				let full = if curPath.Len() == 0 {
-					k
-				} else {
-					curPath + "." + k
-				}
-				if IsSensitiveKey(k) || IsExtraSecret(full, k, extra) {
+				if IsSensitiveKey(k) || (hasExtra && IsExtraSecretLowered(curPath, k, loweredExtra)) {
 					out.Set(k, ConfigValue.Str(REDACTED_MARKER))
 				} else {
-					out.Set(k, RedactValue(child, full, extra))
+					match child {
+						.Map(_) | .List(_) => {
+							let nextPath = if !hasExtra {
+								""
+							} else if curPath.Len() == 0 {
+								k
+							} else {
+								curPath + "." + k
+							}
+							out.Set(k, RedactValue(child, nextPath, loweredExtra))
+						}
+						_ => out.Set(k, child)
+					}
 				}
 			}
 			ConfigValue.Map(out)
@@ -77,16 +202,17 @@ fun RedactValue(v: ConfigValue, curPath: String, extra: List[String]) -> ConfigV
 			let out = List[ConfigValue].WithCapacity(items.Len())
 			var i: I64 = 0
 			for i < items.Len() {
-				out.Push(RedactValue(items[i], curPath, extra))
+				out.Push(RedactValue(items[i], curPath, loweredExtra))
 				i += 1
 			}
 			ConfigValue.List(out)
 		}
-		_ => v.Clone()
+		_ => v
 	}
 }
 
-fun FormatSummaryInto(sb: StringBuilder, v: ConfigValue, prefix: String) {
+fun FormatSummaryRedactedInto(sb: StringBuilder, v: ConfigValue, prefix: String, loweredExtra: List[String]) {
+	let hasExtra = loweredExtra.Len() > 0
 	match v {
 		.Map(m) => {
 			let keys = m.Keys()
@@ -99,9 +225,16 @@ fun FormatSummaryInto(sb: StringBuilder, v: ConfigValue, prefix: String) {
 				} else {
 					prefix + "." + k
 				}
-				match m.Get(k) {
-					.Some(child) => FormatSummaryInto(sb, child, full)
-					.None => {}
+				if IsSensitiveKey(k) || (hasExtra && IsExtraSecretLowered(prefix, k, loweredExtra)) {
+					sb.Append(full)
+					sb.AppendByte(b'=')
+					sb.Append(REDACTED_MARKER)
+					sb.AppendByte(b'\n')
+				} else {
+					match m.Get(k) {
+						.Some(child) => FormatSummaryRedactedInto(sb, child, full, loweredExtra)
+						.None => {}
+					}
 				}
 				i += 1
 			}
@@ -180,7 +313,8 @@ def Config {
 
 	/// Looks up a raw `ConfigValue` by dotted path (zero allocation along the walk).
 	pub fun Get(self, path: String) -> ?ConfigValue {
-		let n = path.Len()
+		let bs = path.Bytes()
+		let n = bs.Len()
 		if n == 0 {
 			return .None
 		}
@@ -188,11 +322,15 @@ def Config {
 		var start: I64 = 0
 		var i: I64 = 0
 		for i <= n {
-			if i == n || path.ByteAt(i) == b'.' {
+			if i == n || bs[i] == b'.' {
 				if i == start {
 					return .None
 				}
-				let seg = path.Slice(start, i)
+				let seg = if start == 0 && i == n {
+					path
+				} else {
+					path.Slice(start, i)
+				}
 				match cur {
 					.Map(m) => {
 						match m.Get(seg) {
@@ -420,28 +558,44 @@ def Config {
 
 	/// Returns a redacted copy of this snapshot with sensitive keys masked as `"***REDACTED***"`.
 	pub fun Redact(self, extraSecrets: List[String]) -> Config {
-		let mergedSecrets = List[String].WithCapacity(self.secretKeys.Len() + extraSecrets.Len())
+		let total = self.secretKeys.Len() + extraSecrets.Len()
+		let mergedSecrets = List[String].WithCapacity(total)
+		let loweredSecrets = List[String].WithCapacity(total)
 		var i: I64 = 0
 		for i < self.secretKeys.Len() {
-			mergedSecrets.Push(self.secretKeys[i])
+			let s = self.secretKeys[i]
+			mergedSecrets.Push(s)
+			loweredSecrets.Push(AsciiLower(s))
 			i += 1
 		}
 		i = 0
 		for i < extraSecrets.Len() {
-			mergedSecrets.Push(extraSecrets[i])
+			let s = extraSecrets[i]
+			mergedSecrets.Push(s)
+			loweredSecrets.Push(AsciiLower(s))
 			i += 1
 		}
 		Config{
-			root: RedactValue(self.root, "", mergedSecrets)
+			root: RedactValue(self.root, "", loweredSecrets)
 			secretKeys: mergedSecrets
 		}
 	}
 
+	/// Streams a deterministic sorted `key=value` summary with sensitive keys redacted directly into `sb`.
+	pub fun FormatSummaryInto(self, sb: StringBuilder) {
+		let loweredSecrets = List[String].WithCapacity(self.secretKeys.Len())
+		var i: I64 = 0
+		for i < self.secretKeys.Len() {
+			loweredSecrets.Push(AsciiLower(self.secretKeys[i]))
+			i += 1
+		}
+		FormatSummaryRedactedInto(sb, self.root, "", loweredSecrets)
+	}
+
 	/// Formats a deterministic sorted `key=value` summary with sensitive keys automatically redacted.
 	pub fun FormatSummary(self) -> String {
-		let safe = self.Redact([])
 		let sb = StringBuilder.WithCapacity(256)
-		FormatSummaryInto(sb, safe.root, "")
+		self.FormatSummaryInto(sb)
 		sb.Build()
 	}
 }

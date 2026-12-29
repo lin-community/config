@@ -5,50 +5,73 @@ import std.json
 import toml
 import yaml
 
-/// Inserts `val` at `path` inside `root` (a `ConfigValue.Map`), creating intermediate maps as needed.
+/// Inserts `val` at `path` inside `root` (a `ConfigValue.Map`) without allocating a segment `List[String]`.
 fun SetDottedPath(
 	root: Map[String, ConfigValue],
 	path: String,
 	val: ConfigValue,
 	limits: ConfigLimits,
+	cloneVal: Bool,
 ) -> Unit ! ConfigError {
-	let parts = try SplitDottedPath(path)
-	if parts.Len() > limits.maxDepth {
-		return .Err(ConfigError.At(.LimitExceeded, path, "key path depth exceeds maxDepth"))
+	let bs = path.Bytes()
+	let n = bs.Len()
+	if n == 0 {
+		return .Err(ConfigError.New(.InvalidValue, "configuration key path must not be empty"))
 	}
-	SetParts(root, parts, 0, val, path)
-}
-
-fun SetParts(
-	cur: Map[String, ConfigValue],
-	parts: List[String],
-	idx: I64,
-	val: ConfigValue,
-	fullPath: String,
-) -> Unit ! ConfigError {
-	let key = parts[idx]
-	if idx == parts.Len() - 1 {
-		cur.Set(key, val.Clone())
-		return .Ok(.())
+	// First pass: validate non-empty segments and maxDepth before mutating `root`.
+	var segCount: I64 = 0
+	var start: I64 = 0
+	var i: I64 = 0
+	for i <= n {
+		if i == n || bs[i] == b'.' {
+			if i == start {
+				return .Err(ConfigError.At(.InvalidValue, path, "empty segment in dotted path"))
+			}
+			segCount += 1
+			if segCount > limits.maxDepth {
+				return .Err(ConfigError.At(.LimitExceeded, path, "key path depth exceeds maxDepth"))
+			}
+			start = i + 1
+		}
+		i += 1
 	}
-	let childMap = match cur.Get(key) {
-		.Some(existing) => {
-			match existing {
-				.Map(m) => m
-				_ => {
+	// Second pass: walk/create intermediate maps iteratively using zero-copy slices.
+	var cur = root
+	start = 0
+	i = 0
+	for i <= n {
+		if i == n || bs[i] == b'.' {
+			let key = if start == 0 && i == n {
+				path
+			} else {
+				path.Slice(start, i)
+			}
+			if i == n {
+				cur.Set(key, if cloneVal { val.Clone() } else { val })
+				return .Ok(.())
+			}
+			cur = match cur.Get(key) {
+				.Some(existing) => {
+					match existing {
+						.Map(m) => m
+						_ => {
+							let m: Map[String, ConfigValue] = [:]
+							cur.Set(key, ConfigValue.Map(m))
+							m
+						}
+					}
+				}
+				.None => {
 					let m: Map[String, ConfigValue] = [:]
 					cur.Set(key, ConfigValue.Map(m))
 					m
 				}
 			}
+			start = i + 1
 		}
-		.None => {
-			let m: Map[String, ConfigValue] = [:]
-			cur.Set(key, ConfigValue.Map(m))
-			m
-		}
+		i += 1
 	}
-	SetParts(childMap, parts, idx + 1, val, fullPath)
+	.Ok(.())
 }
 
 /// Converts a prefixed environment variable name (e.g. `APP__DB__HOST` with prefix `"APP__"`
@@ -137,7 +160,7 @@ def ConfigBuilder {
 	}
 
 	pub fun AddDefault(self, path: String, val: ConfigValue) -> ConfigBuilder ! ConfigError {
-		try SetDottedPath(self.defaults, path, val, self.limits)
+		try SetDottedPath(self.defaults, path, val, self.limits, true)
 		.Ok(self)
 	}
 
@@ -195,7 +218,12 @@ def ConfigBuilder {
 	/// Builds an immutable `Config` snapshot by merging all configured layers in priority order.
 	pub fun Build(self) -> Config ! ConfigError {
 		try self.limits.Validate()
-		var tree = ConfigValue.Map(self.defaults).Clone()
+		var hasTree = self.defaults.Len() > 0
+		var tree = if hasTree {
+			ConfigValue.Map(self.defaults).Clone()
+		} else {
+			ConfigValue.EmptyMap()
+		}
 
 		var i: I64 = 0
 		for i < self.sources.Len() {
@@ -229,7 +257,7 @@ def ConfigBuilder {
 					}
 					let keys = parsed.Keys()
 					keys.Sort()
-					let out: Map[String, ConfigValue] = [:]
+					let out = Map[String, ConfigValue].WithCapacity(keys.Len())
 					var ki: I64 = 0
 					for ki < keys.Len() {
 						let k = keys[ki]
@@ -238,14 +266,19 @@ def ConfigBuilder {
 							.Some(p) => p
 							.None => AsciiLower(k)
 						}
-						try SetDottedPath(out, mapped, ParseScalarText(v), self.limits)
+						try SetDottedPath(out, mapped, ParseScalarText(v), self.limits, false)
 						ki += 1
 					}
 					ConfigValue.Map(out)
 				}
 				_ => ConfigValue.EmptyMap()
 			}
-			tree = try MergeValues(tree, overlay, 0, self.limits)
+			if !hasTree {
+				tree = overlay
+				hasTree = true
+			} else {
+				tree = try MergeValuesOwned(tree, overlay, 0, self.limits)
+			}
 			i += 1
 		}
 
@@ -253,22 +286,47 @@ def ConfigBuilder {
 		for i < self.envSources.Len() {
 			match self.envSources[i] {
 				.EnvMap(prefix, sep, envMap) => {
-					let keys = envMap.Keys()
-					keys.Sort()
-					let out: Map[String, ConfigValue] = [:]
-					var ki: I64 = 0
-					for ki < keys.Len() {
-						let k = keys[ki]
-						let v = envMap.GetOr(k, "")
-						match MapEnvKeyToPath(k, prefix, sep) {
-							.Some(path) => {
-								try SetDottedPath(out, path, ParseScalarText(v), self.limits)
-							}
-							.None => {}
+					let keys = List[String].WithCapacity(envMap.Len())
+					for k, _ in envMap {
+						if prefix.Len() == 0 || k.StartsWith(prefix) {
+							keys.Push(k)
 						}
-						ki += 1
 					}
-					tree = try MergeValues(tree, ConfigValue.Map(out), 0, self.limits)
+					if keys.Len() > 1 {
+						keys.Sort()
+					}
+					match tree {
+						.Map(rootMap) => {
+							var ki: I64 = 0
+							for ki < keys.Len() {
+								let k = keys[ki]
+								let v = envMap.GetOr(k, "")
+								match MapEnvKeyToPath(k, prefix, sep) {
+									.Some(path) => {
+										try SetDottedPath(rootMap, path, ParseScalarText(v), self.limits, false)
+									}
+									.None => {}
+								}
+								ki += 1
+							}
+						}
+						_ => {
+							let out = Map[String, ConfigValue].WithCapacity(keys.Len())
+							var ki: I64 = 0
+							for ki < keys.Len() {
+								let k = keys[ki]
+								let v = envMap.GetOr(k, "")
+								match MapEnvKeyToPath(k, prefix, sep) {
+									.Some(path) => {
+										try SetDottedPath(out, path, ParseScalarText(v), self.limits, false)
+									}
+									.None => {}
+								}
+								ki += 1
+							}
+							tree = try MergeValuesOwned(tree, ConfigValue.Map(out), 0, self.limits)
+						}
+					}
 				}
 				_ => {}
 			}
@@ -281,7 +339,7 @@ def ConfigBuilder {
 				for i < self.overrides.Len() {
 					match self.overrides[i] {
 						.Override(path, val) => {
-							try SetDottedPath(rootMap, path, val, self.limits)
+							try SetDottedPath(rootMap, path, val, self.limits, true)
 						}
 						_ => {}
 					}

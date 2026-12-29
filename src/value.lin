@@ -79,7 +79,7 @@ def ConfigValue {
 				ConfigValue.List(out)
 			}
 			.Map(m) => {
-				let out: Map[String, ConfigValue] = [:]
+				let out = Map[String, ConfigValue].WithCapacity(m.Len())
 				for k, v in m {
 					out.Set(k, v.Clone())
 				}
@@ -103,7 +103,7 @@ pub fun MergeValues(
 		.Map(bm) => {
 			match overlay {
 				.Map(om) => {
-					let merged: Map[String, ConfigValue] = [:]
+					let merged = Map[String, ConfigValue].WithCapacity(bm.Len() + om.Len())
 					for k, v in bm {
 						merged.Set(k, v.Clone())
 					}
@@ -124,6 +124,41 @@ pub fun MergeValues(
 			}
 		}
 		_ => .Ok(overlay.Clone())
+	}
+}
+
+/// Internal in-place merge for freshly owned `base` and `overlay` trees inside `ConfigBuilder.Build`,
+/// avoiding redundant full-tree map reallocations and deep clones across layers.
+fun MergeValuesOwned(
+	base: ConfigValue,
+	overlay: ConfigValue,
+	depth: I64,
+	limits: ConfigLimits,
+) -> ConfigValue ! ConfigError {
+	if depth > limits.maxDepth {
+		return .Err(ConfigError.New(.LimitExceeded, "configuration nesting exceeds maxDepth"))
+	}
+	match base {
+		.Map(bm) => {
+			match overlay {
+				.Map(om) => {
+					for k, ov in om {
+						match bm.Get(k) {
+							.Some(bv) => {
+								let next = try MergeValuesOwned(bv, ov, depth + 1, limits)
+								bm.Set(k, next)
+							}
+							.None => {
+								bm.Set(k, ov)
+							}
+						}
+					}
+					.Ok(ConfigValue.Map(bm))
+				}
+				_ => .Ok(overlay)
+			}
+		}
+		_ => .Ok(overlay)
 	}
 }
 
@@ -185,7 +220,7 @@ pub fun FromTomlValue(v: toml.Value, depth: I64, limits: ConfigLimits) -> Config
 			.Ok(ConfigValue.List(out))
 		}
 		.Table(tbl) => {
-			let out: Map[String, ConfigValue] = [:]
+			let out = Map[String, ConfigValue].WithCapacity(tbl.Len())
 			for k, val in tbl {
 				out.Set(k, try FromTomlValue(val, depth + 1, limits))
 			}
@@ -220,7 +255,7 @@ pub fun FromYamlValue(v: yaml.Value, depth: I64, limits: ConfigLimits) -> Config
 			.Ok(ConfigValue.List(out))
 		}
 		.Map(m) => {
-			let out: Map[String, ConfigValue] = [:]
+			let out = Map[String, ConfigValue].WithCapacity(m.Len())
 			for k, val in m {
 				out.Set(k, try FromYamlValue(val, depth + 1, limits))
 			}
@@ -255,7 +290,7 @@ pub fun FromJsonValue(v: json.Value, depth: I64, limits: ConfigLimits) -> Config
 			.Ok(ConfigValue.List(out))
 		}
 		.Obj(m) => {
-			let out: Map[String, ConfigValue] = [:]
+			let out = Map[String, ConfigValue].WithCapacity(m.Len())
 			for k, val in m {
 				out.Set(k, try FromJsonValue(val, depth + 1, limits))
 			}
@@ -358,19 +393,32 @@ fun ParseStrictF64(s: String) -> ?F64 {
 
 /// Coerces raw `.env` / environment text into `Bool`, `Int`, `Float`, or `Str`.
 pub fun ParseScalarText(raw: String) -> ConfigValue {
-	let lower = AsciiLower(raw)
-	if lower == "true" {
+	let bs = raw.Bytes()
+	let n = bs.Len()
+	if n == 4 && (bs[0] | 0x20u8) == b't' && (bs[1] | 0x20u8) == b'r' &&
+			(bs[2] | 0x20u8) == b'u' && (bs[3] | 0x20u8) == b'e' {
 		return ConfigValue.Bool(true)
 	}
-	if lower == "false" {
+	if n == 5 && (bs[0] | 0x20u8) == b'f' && (bs[1] | 0x20u8) == b'a' &&
+			(bs[2] | 0x20u8) == b'l' && (bs[3] | 0x20u8) == b's' && (bs[4] | 0x20u8) == b'e' {
 		return ConfigValue.Bool(false)
 	}
 	match ParseStrictI64(raw) {
 		.Some(v) => return ConfigValue.Int(v)
 		.None => {}
 	}
-	if raw.Contains(".") || raw.Contains("e") || raw.Contains("E") {
-		match math.ParseF64(raw.Bytes()) {
+	var hasFloatHint = false
+	var i: I64 = 0
+	for i < n {
+		let b = bs[i]
+		if b == b'.' || b == b'e' || b == b'E' {
+			hasFloatHint = true
+			break
+		}
+		i += 1
+	}
+	if hasFloatHint {
+		match math.ParseF64(bs) {
 			.Some(f) => {
 				if math.IsFinite(f) {
 					return ConfigValue.Float(f)

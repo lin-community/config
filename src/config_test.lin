@@ -435,3 +435,49 @@ fun TestConfigConcurrentStoreRaceStress(t: ^testing.Test) {
 		finished += 1
 	}
 }
+
+@Test
+fun TestFormatSummaryIntoAndSensitiveKeyParity(t: ^testing.Test) {
+	// All 15 sensitive patterns case-insensitively + non-sensitive short/medium keys.
+	for sens in [
+		"PASSWORD", "db_passwd", "SSH_Passphrase", "client_Secret", "jwt_TOKEN", "api_key",
+		"API-KEY", "ApiKey", "rsa_private_key", "private-key", "aws_access_key", "access-key",
+		"db_Credential", "Authorization", "BearerToken",
+	] {
+		t.Assert(IsSensitiveKey(sens), "expected sensitive key: " + sens)
+	}
+	for plain in ["", "db", "host", "port", "user", "timeout", "pool_size", "pass", "tok"] {
+		t.Assert(!IsSensitiveKey(plain), "expected non-sensitive key: " + plain)
+	}
+
+	// FormatSummaryInto preserves prefix, redacts marked & built-in secrets, and matches FormatSummary exactly.
+	let b = ConfigBuilder.New()
+		.MarkSecret("db.pin")
+		.AddJson(#"{"server":{"host":"127.0.0.1","port":8080},"db":{"user":"app","password":"p1","pin":"9999"}}"#)
+	let cfg1 = match b.Build() {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	// Verify calling Build() twice on the same ConfigBuilder is idempotent (no shared mutation).
+	let cfg2 = match b.Build() {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let s1 = cfg1.FormatSummary()
+	let s2 = cfg2.FormatSummary()
+	t.Equal(s1, s2, "repeated Build() produces identical config")
+	t.Assert(s1.Contains("db.password=***REDACTED***"))
+	t.Assert(s1.Contains("db.pin=***REDACTED***"))
+	t.Assert(!s1.Contains("p1") && !s1.Contains("9999"))
+
+	let sb = StringBuilder.WithCapacity(256)
+	sb.Append("HDR\n")
+	cfg1.FormatSummaryInto(sb)
+	t.Equal(sb.Build(), "HDR\n" + s1, "FormatSummaryInto matches FormatSummary")
+}
