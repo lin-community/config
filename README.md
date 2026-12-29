@@ -1,5 +1,7 @@
 # config
 
+English | [简体中文](README.zh-CN.md)
+
 Pure-Lin layered configuration loader with immutable snapshots, multi-format parsing, env prefix mapping, dotted-path typed queries, automatic secret redaction, and debounced atomic hot reload.
 
 ## Features
