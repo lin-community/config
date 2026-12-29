@@ -5,10 +5,10 @@
 import fsnotify
 
 /// Callback invoked outside the store lock after a new valid `Config` snapshot is installed.
-pub type ConfigCallback = (Config) -> Unit
+pub alias ConfigCallback = (Config) -> Unit
 
 /// Optional callback invoked when a hot reload attempt fails (previous valid snapshot is kept).
-pub type ConfigErrorCallback = (ConfigError) -> Unit
+pub alias ConfigErrorCallback = (ConfigError) -> Unit
 
 struct ConfigStoreState {
 	current: Config

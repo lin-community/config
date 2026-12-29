@@ -1,7 +1,7 @@
 [package]
 name = "config"
 version = "0.1.0"
-lin = ">=0.22.0"
+lin = ">=0.22.0-rc.1"
 entry = "src"
 description = "Pure-Lin layered configuration loader with defaults, TOML/YAML/JSON/.env files, env prefix mapping, dotted-path typed queries, secret redaction, and debounced atomic hot reload."
 description_zh = "纯 Lin 分层配置加载器：支持默认值、TOML/YAML/JSON/.env 文件、环境变量前缀映射、点路径强类型查询、敏感字段脱敏与防抖原子热重载。"
