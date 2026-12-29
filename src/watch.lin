@@ -159,6 +159,7 @@ pub struct ConfigWatcher {
 	store: ConfigStore
 	stopCh: Channel[Bool]
 	doneCh: Channel[Bool]
+	closeOnce: Channel[Bool]
 }
 
 def ConfigWatcher {
@@ -204,12 +205,15 @@ def ConfigWatcher {
 		}
 		let stopCh = Channel[Bool].New(1)
 		let doneCh = Channel[Bool].New(1)
+		let closeOnce = Channel[Bool].New(1)
+		_ = closeOnce.TrySend(true)
 		_ = spawn WatchLoop(evCh, stopCh, doneCh, store, reloadFn, onError)
 		.Ok(ConfigWatcher{
 			watcher: w
 			store: store
 			stopCh: stopCh
 			doneCh: doneCh
+			closeOnce: closeOnce
 		})
 	}
 
@@ -254,19 +258,27 @@ def ConfigWatcher {
 		}
 		let stopCh = Channel[Bool].New(1)
 		let doneCh = Channel[Bool].New(1)
+		let closeOnce = Channel[Bool].New(1)
+		_ = closeOnce.TrySend(true)
 		_ = spawn WatchFileLoop(evCh, stopCh, doneCh, cfgPath, store, errCh)
 		.Ok(ConfigWatcher{
 			watcher: w
 			store: store
 			stopCh: stopCh
 			doneCh: doneCh
+			closeOnce: closeOnce
 		})
 	}
 
-	/// Stops the background reload loop and closes the underlying filesystem watcher.
+	/// Stops the background reload loop and closes the underlying filesystem watcher (idempotent).
 	pub fun Close(self) {
-		_ = self.stopCh.TrySend(true)
-		self.watcher.Close()
-		_ = <-self.doneCh
+		match self.closeOnce.TryRecv() {
+			.Ok(_) => {
+				_ = self.stopCh.TrySend(true)
+				self.watcher.Close()
+				_ = <-self.doneCh
+			}
+			_ => {}
+		}
 	}
 }

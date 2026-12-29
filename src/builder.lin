@@ -227,13 +227,19 @@ def ConfigBuilder {
 						.Ok(m) => m
 						.Err(e) => return .Err(ConfigError.New(.Parse, "dotenv parse error: " + e))
 					}
+					let keys = parsed.Keys()
+					keys.Sort()
 					let out: Map[String, ConfigValue] = [:]
-					for k, v in parsed {
+					var ki: I64 = 0
+					for ki < keys.Len() {
+						let k = keys[ki]
+						let v = parsed.GetOr(k, "")
 						let mapped = match MapEnvKeyToPath(k, "", "__") {
 							.Some(p) => p
 							.None => AsciiLower(k)
 						}
 						try SetDottedPath(out, mapped, ParseScalarText(v), self.limits)
+						ki += 1
 					}
 					ConfigValue.Map(out)
 				}
@@ -247,14 +253,20 @@ def ConfigBuilder {
 		for i < self.envSources.Len() {
 			match self.envSources[i] {
 				.EnvMap(prefix, sep, envMap) => {
+					let keys = envMap.Keys()
+					keys.Sort()
 					let out: Map[String, ConfigValue] = [:]
-					for k, v in envMap {
+					var ki: I64 = 0
+					for ki < keys.Len() {
+						let k = keys[ki]
+						let v = envMap.GetOr(k, "")
 						match MapEnvKeyToPath(k, prefix, sep) {
 							.Some(path) => {
 								try SetDottedPath(out, path, ParseScalarText(v), self.limits)
 							}
 							.None => {}
 						}
+						ki += 1
 					}
 					tree = try MergeValues(tree, ConfigValue.Map(out), 0, self.limits)
 				}

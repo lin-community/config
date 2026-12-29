@@ -1,7 +1,6 @@
 @file:When(BuildTarget.IS_TEST)
 
 import std.fs
-import std.os
 import std.testing
 import std.time
 
@@ -143,6 +142,7 @@ fun TestErrorsDurationAndAdversarialLimits(t: ^testing.Test) {
 	}
 }
 
+@When(BuildTarget.HAS_FS && BuildTarget.HAS_THREADS)
 fun ReaderWorker(store: ConfigStore, done: Channel[Bool]) {
 	var k: I64 = 0
 	for k < 50 {
@@ -153,6 +153,7 @@ fun ReaderWorker(store: ConfigStore, done: Channel[Bool]) {
 	_ = done.TrySend(true)
 }
 
+@When(BuildTarget.HAS_FS && BuildTarget.HAS_THREADS)
 fun WriterWorker(store: ConfigStore, done: Channel[Bool]) {
 	var k: I64 = 0
 	for k < 20 {
@@ -166,6 +167,7 @@ fun WriterWorker(store: ConfigStore, done: Channel[Bool]) {
 	_ = done.TrySend(true)
 }
 
+@When(BuildTarget.HAS_FS && BuildTarget.HAS_THREADS)
 fun LoadCfgFile(cfgPath: String) -> Config ! ConfigError {
 	match ConfigBuilder.New().AddFile(cfgPath) {
 		.Ok(b) => b.Build()
@@ -176,16 +178,13 @@ fun LoadCfgFile(cfgPath: String) -> Config ! ConfigError {
 @When(BuildTarget.HAS_FS && BuildTarget.HAS_THREADS)
 @Test
 fun TestHotReloadAndConcurrentSnapshots(t: ^testing.Test) {
-	let dir = os.TempDir() + "/lin_config_test_" + time.NowNanos().ToString()
+	let dir = t.TempDir() + "/lin_config_test"
 	match fs.EnsureDir(dir) {
 		.Ok(_) => {}
 		.Err(e) => {
 			t.Fail(e.ToString())
 			return
 		}
-	}
-	defer {
-		_ = fs.RemoveAll(dir)
 	}
 	let cfgPath = dir + "/app.toml"
 	match fs.WriteText(cfgPath, "[server]\nport = 8080\n") {
@@ -284,6 +283,154 @@ fun TestHotReloadAndConcurrentSnapshots(t: ^testing.Test) {
 	_ = spawn WriterWorker(store, done)
 	var finished: I64 = 0
 	for finished < 3 {
+		_ = <-done
+		finished += 1
+	}
+
+	// Verify Close() is idempotent (double close never deadlocks).
+	w.Close()
+	w.Close()
+}
+
+@Test
+fun TestConfigTypeCoercionListsAndSubConfigRedaction(t: ^testing.Test) {
+	// ParseStrictI64 overflow / trailing-char boundary tests
+	match ParseScalarText("9223372036854775807") {
+		.Int(n) => t.Equal(n, 9223372036854775807)
+		_ => t.Fail("expected INT64_MAX to parse as Int")
+	}
+	for nonInt in [
+		"9223372036854775808", "-9223372036854775809", "-9223372036854775808999",
+		"-9223372036854775808abc",
+	] {
+		match ParseScalarText(nonInt) {
+			.Str(s) => t.Equal(s, nonInt)
+			_ => t.Fail("expected out-of-range/malformed integer to stay Str: " + nonInt)
+		}
+	}
+
+	let jsonPayload = """
+		{
+			"tags": ["web", "api", 42, true],
+			"ratio_str": "1.25",
+			"bad_float": "NaN",
+			"auth": {
+				"api-key": "k-secret-1",
+				"access_key": "ak-secret-2",
+				"private-key": "pk-secret-3",
+				"passphrase": "pp-secret-4",
+				"bearer": "br-secret-5"
+			},
+			"db": {
+				"host": "db.internal",
+				"password": "db-password-9",
+				"custom_pin": "998877"
+			},
+			"nodes": [
+				{"name": "n1", "token": "tok-node-1"},
+				{"name": "n2", "secret": "sec-node-2"}
+			]
+		}
+		"""
+	let b = ConfigBuilder.New().MarkSecret("db.custom_pin").AddJson(jsonPayload)
+
+	let cfg = match b.Build() {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+
+	// Typed list & float string coercion (NaN rejected)
+	match cfg.GetStringList("tags") {
+		.Some(list) => {
+			t.Equal(list.Len(), 4)
+			t.Equal(list[0], "web")
+			t.Equal(list[1], "api")
+			t.Equal(list[2], "42")
+			t.Equal(list[3], "true")
+		}
+		.None => t.Fail("expected tags string list")
+	}
+	t.Equal(cfg.GetF64Or("ratio_str", 0.0), 1.25)
+	match cfg.GetF64("bad_float") {
+		.Some(_) => t.Fail("NaN must be rejected by GetF64")
+		.None => {}
+	}
+
+	// Secret redaction in FormatSummary across all sensitive patterns & nested lists
+	let summary = cfg.FormatSummary()
+	for leaked in [
+		"k-secret-1", "ak-secret-2", "pk-secret-3", "pp-secret-4", "br-secret-5", "db-password-9",
+		"998877", "tok-node-1", "sec-node-2",
+	] {
+		t.Assert(!summary.Contains(leaked), "FormatSummary leaked secret: " + leaked)
+	}
+
+	// SubConfig preserves and re-roots MarkSecret("db.custom_pin")
+	match cfg.GetSubConfig("db") {
+		.Some(sub) => {
+			let subSummary = sub.FormatSummary()
+			t.Assert(!subSummary.Contains("998877"), "SubConfig leaked marked custom_pin")
+			t.Assert(!subSummary.Contains("db-password-9"), "SubConfig leaked db password")
+			t.Assert(subSummary.Contains("host=db.internal"), "SubConfig preserved non-secret host")
+		}
+		.None => t.Fail("expected db sub-config")
+	}
+}
+
+@When(BuildTarget.HAS_FS && BuildTarget.HAS_THREADS)
+@Test
+fun TestConfigConcurrentStoreRaceStress(t: ^testing.Test) {
+	let initCfg = match ConfigBuilder.New().AddJson(#"{"server":{"port":8000},"auth":{"token":"t0"}}"#).Build() {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let store = ConfigStore.New(initCfg)
+	let done = Channel[Bool].New(8)
+	var r = 0
+	for r < 4 {
+		_ = spawn {
+			var k = 0
+			for k < 100 {
+				let snap = store.Get()
+				let p = snap.GetI64Or("server.port", -1)
+				if p < 8000 {
+					return
+				}
+				let s = snap.FormatSummary()
+				if s.Contains("t0") || s.Contains("t-new") {
+					return
+				}
+				k += 1
+			}
+			_ = done.TrySend(true)
+		}
+		r += 1
+	}
+	var w = 0
+	for w < 2 {
+		_ = spawn {
+			var k = 0
+			for k < 40 {
+				match ConfigBuilder.New()
+					.AddJson(#"{"server":{"port":9090},"auth":{"token":"t-new"}}"#)
+					.Build() {
+					.Ok(c) => store.Swap(c)
+					.Err(_) => {}
+				}
+				k += 1
+			}
+			_ = done.TrySend(true)
+		}
+		w += 1
+	}
+	var finished = 0
+	for finished < 6 {
 		_ = <-done
 		finished += 1
 	}

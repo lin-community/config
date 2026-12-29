@@ -33,10 +33,12 @@ pub fun SplitDottedPath(path: String) -> List[String] ! ConfigError {
 /// Returns `true` when `key` looks sensitive (password, secret, token, api_key, private_key, etc.).
 pub fun IsSensitiveKey(key: String) -> Bool {
 	let lower = AsciiLower(key)
-	lower.Contains("password") || lower.Contains("passwd") || lower.Contains("secret") ||
-		lower.Contains("token") || lower.Contains("api_key") || lower.Contains("apikey") ||
-		lower.Contains("private_key") || lower.Contains("credential") ||
-		lower.Contains("authorization")
+	lower.Contains("password") || lower.Contains("passwd") || lower.Contains("passphrase") ||
+		lower.Contains("secret") || lower.Contains("token") || lower.Contains("api_key") ||
+		lower.Contains("api-key") || lower.Contains("apikey") || lower.Contains("private_key") ||
+		lower.Contains("private-key") || lower.Contains("access_key") ||
+		lower.Contains("access-key") || lower.Contains("credential") ||
+		lower.Contains("authorization") || lower.Contains("bearer")
 }
 
 fun IsExtraSecret(path: String, key: String, extra: List[String]) -> Bool {
@@ -288,6 +290,34 @@ def Config {
 				match v {
 					.Float(f) => .Some(f)
 					.Int(n) => .Some(n as F64)
+					.Str(s) => ParseStrictF64(s)
+					_ => .None
+				}
+			}
+			.None => .None
+		}
+	}
+
+	/// Returns a `List[String]` if `path` holds a list whose elements are scalars convertible to string.
+	pub fun GetStringList(self, path: String) -> ?List[String] {
+		match self.Get(path) {
+			.Some(v) => {
+				match v {
+					.List(items) => {
+						let out = List[String].WithCapacity(items.Len())
+						var i: I64 = 0
+						for i < items.Len() {
+							match items[i] {
+								.Str(s) => out.Push(s)
+								.Int(n) => out.Push(n.ToString())
+								.Float(f) => out.Push(f.ToString())
+								.Bool(b) => out.Push(if b { "true" } else { "false" })
+								_ => return .None
+							}
+							i += 1
+						}
+						.Some(out)
+					}
 					_ => .None
 				}
 			}
@@ -361,12 +391,26 @@ def Config {
 		}
 	}
 
-	/// Returns a sub-snapshot rooted at `path`.
+	/// Returns a sub-snapshot rooted at `path`, preserving and re-rooting marked secret paths.
 	pub fun GetSubConfig(self, path: String) -> ?Config {
 		match self.Get(path) {
 			.Some(v) => {
 				match v {
-					.Map(_) => .Some(Config{ root: v.Clone(); secretKeys: self.secretKeys })
+					.Map(_) => {
+						let prefixLower = AsciiLower(path) + "."
+						let subSecrets = List[String].WithCapacity(self.secretKeys.Len())
+						var i: I64 = 0
+						for i < self.secretKeys.Len() {
+							let sk = self.secretKeys[i]
+							subSecrets.Push(sk)
+							let skLower = AsciiLower(sk)
+							if skLower.StartsWith(prefixLower) && sk.Len() > prefixLower.Len() {
+								subSecrets.Push(sk.Slice(prefixLower.Len(), sk.Len()))
+							}
+							i += 1
+						}
+						.Some(Config{ root: v.Clone(); secretKeys: subSecrets })
+					}
 					_ => .None
 				}
 			}

@@ -331,13 +331,29 @@ fun ParseStrictI64(s: String) -> ?I64 {
 				return .None
 			}
 			if acc == maxDiv10 && d == 8 {
-				return .Some(-9223372036854775807 - 1)
+				if i == n - 1 {
+					return .Some(-9223372036854775807 - 1)
+				}
+				return .None
 			}
 			acc = acc * 10 + d
 		}
 		i += 1
 	}
 	.Some(if neg { -acc } else { acc })
+}
+
+fun ParseStrictF64(s: String) -> ?F64 {
+	let trimmed = s.Trim()
+	if trimmed.Len() == 0 {
+		return .None
+	}
+	match math.ParseF64(trimmed.Bytes()) {
+		.Some(f) => {
+			if math.IsFinite(f) { .Some(f) } else { .None }
+		}
+		.None => .None
+	}
 }
 
 /// Coerces raw `.env` / environment text into `Bool`, `Int`, `Float`, or `Str`.
