@@ -159,7 +159,7 @@ pub struct ConfigWatcher {
 	store: ConfigStore
 	stopCh: Channel[Bool]
 	doneCh: Channel[Bool]
-	closeOnce: Channel[Bool]
+	closeOnce: ?Channel[Bool] = .None
 }
 
 def ConfigWatcher {
@@ -213,7 +213,7 @@ def ConfigWatcher {
 			store: store
 			stopCh: stopCh
 			doneCh: doneCh
-			closeOnce: closeOnce
+			closeOnce: .Some(closeOnce)
 		})
 	}
 
@@ -266,19 +266,28 @@ def ConfigWatcher {
 			store: store
 			stopCh: stopCh
 			doneCh: doneCh
-			closeOnce: closeOnce
+			closeOnce: .Some(closeOnce)
 		})
 	}
 
 	/// Stops the background reload loop and closes the underlying filesystem watcher (idempotent).
 	pub fun Close(self) {
-		match self.closeOnce.TryRecv() {
-			.Ok(_) => {
+		match self.closeOnce {
+			.Some(ch) => {
+				match ch.TryRecv() {
+					.Ok(_) => {
+						_ = self.stopCh.TrySend(true)
+						self.watcher.Close()
+						_ = <-self.doneCh
+					}
+					_ => {}
+				}
+			}
+			.None => {
 				_ = self.stopCh.TrySend(true)
 				self.watcher.Close()
 				_ = <-self.doneCh
 			}
-			_ => {}
 		}
 	}
 }
