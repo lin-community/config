@@ -1,6 +1,6 @@
 [package]
 name = "config"
-version = "0.1.3"
+version = "0.1.4"
 lin = ">=0.22.0"
 entry = "src"
 description = "Pure-Lin layered configuration loader with defaults, TOML/YAML/JSON/.env files, env prefix mapping, dotted-path typed queries, secret redaction, and debounced atomic hot reload."
