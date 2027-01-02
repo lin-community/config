@@ -30,11 +30,11 @@ fun Load() -> config.Config ! config.ConfigError {
 
 ## Benchmarks
 
-Measured with the official `Lin 0.22.0-rc.1` toolchain (`lin bench --opt speed --samples 5 --time 200ms`) on `aarch64-macos`:
+Measured with the official `Lin 0.22.0` toolchain (`lin bench --opt speed --samples 5 --time 200ms`) on `aarch64-macos` (`config 0.1.5`):
 
-| Benchmark | `0.1.1` Median | `0.1.2` Median | Speedup | `0.1.2` B/op | `0.1.2` allocs/op |
-| :--- | ---: | ---: | ---: | ---: | ---: |
-| `BenchGetDottedPath` | 124.3 ns (0 B / 0a) | 132.0 ns | ~1.0× | 0 B | 0 |
-| `BenchMergeAndBuildTomlYamlEnv` | 40.0 us (27.8 KB / 178a) | 24.9 us | **1.61×** | 14.8 KB | 106 |
-| `BenchRedactConfig` | 4.7 us (3.3 KB / 30a) | 4.1 us | **1.15×** | 3.1 KB | 20 |
-| `BenchFormatSummaryInto` (reusable `StringBuilder`) | — | 2.9 us | — | 685 B | 21 |
+| Benchmark | `0.1.5` Median | `0.1.5` B/op | `0.1.5` allocs/op |
+| :--- | ---: | ---: | ---: |
+| `BenchGetDottedPath` | 128.1 ns | 0 B | 0 |
+| `BenchMergeAndBuildTomlYamlEnv` | 17.5 us | 12.0 KB | 71 |
+| `BenchRedactConfig` | 4.3 us | 3.1 KB | 20 |
+| `BenchFormatSummaryInto` (reusable `StringBuilder`) | 3.1 us | 685 B | 21 |

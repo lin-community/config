@@ -15,11 +15,11 @@
 
 ## 性能基准
 
-测于官方 `Lin 0.22.0-rc.1`（`aarch64-macos`，`lin bench --opt speed --samples 5 --time 200ms`）：
+测于官方 `Lin 0.22.0`（`aarch64-macos`，`lin bench --opt speed --samples 5 --time 200ms`，`config 0.1.5`）：
 
-| 基准项 | `0.1.1` 中位数 | `0.1.2` 中位数 | 加速比 | `0.1.2` B/op | `0.1.2` allocs/op |
-| :--- | ---: | ---: | ---: | ---: | ---: |
-| `BenchGetDottedPath` | 124.3 ns (0 B / 0a) | 132.0 ns | ~1.0× | 0 B | 0 |
-| `BenchMergeAndBuildTomlYamlEnv` | 40.0 us (27.8 KB / 178a) | 24.9 us | **1.61×** | 14.8 KB | 106 |
-| `BenchRedactConfig` | 4.7 us (3.3 KB / 30a) | 4.1 us | **1.15×** | 3.1 KB | 20 |
-| `BenchFormatSummaryInto`（复用 `StringBuilder`） | — | 2.9 us | — | 685 B | 21 |
+| 基准项 | `0.1.5` 中位数 | `0.1.5` B/op | `0.1.5` allocs/op |
+| :--- | ---: | ---: | ---: |
+| `BenchGetDottedPath` | 128.1 ns | 0 B | 0 |
+| `BenchMergeAndBuildTomlYamlEnv` | 17.5 us | 12.0 KB | 71 |
+| `BenchRedactConfig` | 4.3 us | 3.1 KB | 20 |
+| `BenchFormatSummaryInto`（复用 `StringBuilder`） | 3.1 us | 685 B | 21 |

@@ -2,6 +2,7 @@
 
 @file:When(BuildTarget.HAS_FS && BuildTarget.HAS_THREADS)
 
+import core.atomic
 import fsnotify
 
 /// Callback invoked outside the store lock after a new valid `Config` snapshot is installed.
@@ -18,57 +19,41 @@ struct ConfigStoreState {
 /// Thread-safe snapshot container allowing concurrent readers and atomic swaps.
 /// Listeners are always invoked **outside** the internal lock to prevent deadlocks.
 pub struct ConfigStore {
-	state: ^ConfigStoreState
-	lock: Channel[Bool]
-}
-
-fun LockStore(lock: Channel[Bool]) {
-	_ = <-lock
-}
-
-fun UnlockStore(lock: Channel[Bool]) {
-	_ = lock.TrySend(true)
+	state: Mutex[ConfigStoreState]
 }
 
 def ConfigStore {
 	pub fun New(initial: Config) -> ConfigStore {
-		let lock = Channel[Bool].New(1)
-		_ = lock.TrySend(true)
 		ConfigStore{
-			state: box ConfigStoreState{ current: initial.Clone(); listeners: [] }
-			lock: lock
+			state: Mutex[ConfigStoreState].New(ConfigStoreState{ current: initial.Clone(); listeners: [] })
 		}
 	}
 
 	/// Returns an isolated snapshot clone of the current configuration.
 	pub fun Get(self) -> Config {
-		LockStore(self.lock)
-		let snap = self.state.current.Clone()
-		UnlockStore(self.lock)
-		snap
+		self.state.With { st => st.current.Clone() }
 	}
 
 	/// Registers a listener invoked outside the lock on every successful `Swap`.
 	pub fun OnReload(self, cb: ConfigCallback) {
-		LockStore(self.lock)
-		self.state.listeners.Push(cb)
-		UnlockStore(self.lock)
+		self.state.With { st => st.listeners.Push(cb) }
 	}
 
 	/// Atomically replaces the active snapshot and notifies listeners strictly outside the lock.
 	pub fun Swap(self, next: Config) {
-		LockStore(self.lock)
-		self.state.current = next.Clone()
-		let cbs = List[ConfigCallback].WithCapacity(self.state.listeners.Len())
-		var i: I64 = 0
-		for i < self.state.listeners.Len() {
-			cbs.Push(self.state.listeners[i])
-			i += 1
+		let cbs = self.state.With { st =>
+			st.current = next.Clone()
+			let copy = List[ConfigCallback].WithCapacity(st.listeners.Len())
+			var i: I64 = 0
+			for i < st.listeners.Len() {
+				copy.Push(st.listeners[i])
+				i += 1
+			}
+			copy
 		}
-		UnlockStore(self.lock)
 
 		let notifySnap = next.Clone()
-		i = 0
+		var i: I64 = 0
 		for i < cbs.Len() {
 			cbs[i](notifySnap.Clone())
 			i += 1
@@ -78,8 +63,8 @@ def ConfigStore {
 
 fun WatchLoop(
 	evCh: Channel[fsnotify.WatchEvent],
-	stopCh: Channel[Bool],
-	doneCh: Channel[Bool],
+	stopCh: Channel[Unit],
+	doneCh: Channel[Unit],
 	store: ConfigStore,
 	reloadFn: () -> Config ! ConfigError,
 	onError: ?ConfigErrorCallback,
@@ -112,13 +97,13 @@ fun WatchLoop(
 			}
 		}
 	}
-	_ = doneCh.TrySend(true)
+	_ = doneCh.TrySend(.())
 }
 
 fun WatchFileLoop(
 	evCh: Channel[fsnotify.WatchEvent],
-	stopCh: Channel[Bool],
-	doneCh: Channel[Bool],
+	stopCh: Channel[Unit],
+	doneCh: Channel[Unit],
 	cfgPath: String,
 	store: ConfigStore,
 	errCh: Channel[String],
@@ -150,16 +135,16 @@ fun WatchFileLoop(
 			}
 		}
 	}
-	_ = doneCh.TrySend(true)
+	_ = doneCh.TrySend(.())
 }
 
 /// Reloads a `ConfigStore` from `reloadFn` whenever any watched directory/file changes.
 pub struct ConfigWatcher {
 	watcher: fsnotify.Watcher
 	store: ConfigStore
-	stopCh: Channel[Bool]
-	doneCh: Channel[Bool]
-	closeOnce: ?Channel[Bool] = .None
+	stopCh: Channel[Unit]
+	doneCh: Channel[Unit]
+	closed: ^atomic.Bool
 }
 
 def ConfigWatcher {
@@ -203,17 +188,16 @@ def ConfigWatcher {
 				return .Err(ConfigError.At(.Watch, watchPath, e.ToString()))
 			}
 		}
-		let stopCh = Channel[Bool].New(1)
-		let doneCh = Channel[Bool].New(1)
-		let closeOnce = Channel[Bool].New(1)
-		_ = closeOnce.TrySend(true)
+		let stopCh = Channel[Unit].New(1)
+		let doneCh = Channel[Unit].New(1)
+		let closed = box atomic.Bool.New(false)
 		_ = spawn WatchLoop(evCh, stopCh, doneCh, store, reloadFn, onError)
 		.Ok(ConfigWatcher{
 			watcher: w
 			store: store
 			stopCh: stopCh
 			doneCh: doneCh
-			closeOnce: .Some(closeOnce)
+			closed: closed
 		})
 	}
 
@@ -256,38 +240,25 @@ def ConfigWatcher {
 				return .Err(ConfigError.At(.Watch, watchPath, e.ToString()))
 			}
 		}
-		let stopCh = Channel[Bool].New(1)
-		let doneCh = Channel[Bool].New(1)
-		let closeOnce = Channel[Bool].New(1)
-		_ = closeOnce.TrySend(true)
+		let stopCh = Channel[Unit].New(1)
+		let doneCh = Channel[Unit].New(1)
+		let closed = box atomic.Bool.New(false)
 		_ = spawn WatchFileLoop(evCh, stopCh, doneCh, cfgPath, store, errCh)
 		.Ok(ConfigWatcher{
 			watcher: w
 			store: store
 			stopCh: stopCh
 			doneCh: doneCh
-			closeOnce: .Some(closeOnce)
+			closed: closed
 		})
 	}
 
 	/// Stops the background reload loop and closes the underlying filesystem watcher (idempotent).
 	pub fun Close(self) {
-		match self.closeOnce {
-			.Some(ch) => {
-				match ch.TryRecv() {
-					.Ok(_) => {
-						_ = self.stopCh.TrySend(true)
-						self.watcher.Close()
-						_ = <-self.doneCh
-					}
-					_ => {}
-				}
-			}
-			.None => {
-				_ = self.stopCh.TrySend(true)
-				self.watcher.Close()
-				_ = <-self.doneCh
-			}
+		if self.closed.CompareExchange(false, true) {
+			_ = self.stopCh.TrySend(.())
+			self.watcher.Close()
+			_ = <-self.doneCh
 		}
 	}
 }
